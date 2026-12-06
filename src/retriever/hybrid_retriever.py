@@ -52,20 +52,20 @@ def _extract_expanded_hops(exp_info: Any) -> int:
     return exp_info[1] if isinstance(exp_info, tuple) else 1
 
 
+_DOC_INTENT_RE = re.compile(
+    r"\b(?:docs?|documentation|readme|guides?|tutorial|changelog|adr|rfc|markdown|manual)\b",
+    re.IGNORECASE,
+)
+
+
 def _compute_post_multiplier(
     chunk: CodeChunk,
-    eff_test_penalty: float,
-    eff_fixture_penalty: float,
-    noise_penalty: float,
+    penalties: Dict[ChunkClass, float],
     hop_decay: float,
     expanded_repos: Optional[Dict[str, Any]],
 ) -> float:
     chunk_class = classify(chunk.file_path)
-    penalty = {
-        ChunkClass.TEST: eff_test_penalty,
-        ChunkClass.FIXTURE: eff_fixture_penalty,
-        ChunkClass.NOISE: noise_penalty,
-    }.get(chunk_class, 1.0)
+    penalty = penalties.get(chunk_class, 1.0)
     if chunk_class == ChunkClass.TEST and (chunk.symbol_name or "").startswith(
         "Example"
     ):
@@ -174,6 +174,7 @@ class HybridRetriever:
         test_penalty: float = 0.65,
         fixture_penalty: float = 0.5,
         noise_penalty: float = 0.4,
+        doc_penalty: float = 0.75,
         reranker: Optional[BaseReranker] = None,
         reranker_enabled: Optional[bool] = None,
         reranker_provider: Optional[str] = None,
@@ -191,6 +192,7 @@ class HybridRetriever:
         self.test_penalty = test_penalty
         self.fixture_penalty = fixture_penalty
         self.noise_penalty = noise_penalty
+        self.doc_penalty = doc_penalty
         self.reranker = reranker
         self.reranker_enabled = reranker_enabled
         self.reranker_provider = reranker_provider
@@ -338,6 +340,13 @@ class HybridRetriever:
             if profile.override_fixture_penalty is not None
             else self.fixture_penalty
         )
+        eff_doc_penalty = 1.0 if _DOC_INTENT_RE.search(query) else self.doc_penalty
+        penalties = {
+            ChunkClass.TEST: eff_test_penalty,
+            ChunkClass.FIXTURE: eff_fixture_penalty,
+            ChunkClass.NOISE: self.noise_penalty,
+            ChunkClass.DOC: eff_doc_penalty,
+        }
 
         base_scores: Dict[str, float] = {}
         post_mult: Dict[str, float] = {}
@@ -368,9 +377,7 @@ class HybridRetriever:
 
             mult = _compute_post_multiplier(
                 chunk,
-                eff_test_penalty,
-                eff_fixture_penalty,
-                self.noise_penalty,
+                penalties,
                 self.hop_decay,
                 expanded_repos,
             )

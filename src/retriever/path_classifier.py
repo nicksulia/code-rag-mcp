@@ -10,6 +10,7 @@ class ChunkClass(Enum):
     TEST = "test"
     FIXTURE = "fixture"
     NOISE = "noise"
+    DOC = "doc"
 
 
 _I = re.IGNORECASE
@@ -54,6 +55,9 @@ RULES: List[Tuple[Pattern[str], ChunkClass]] = [
     # --- forward-looking (inert until those languages are indexed) ---
     (re.compile(r"(^|/)[^/]*Test\.kts?$"), ChunkClass.TEST),  # Kotlin
     (re.compile(r"(^|/)[^/]*\.feature$"), ChunkClass.TEST),  # Gherkin
+    # --- doc: documentation directories and prose documentation files ---
+    (re.compile(r"(^|/)docs?/", _I), ChunkClass.DOC),
+    (re.compile(r"(^|/)[^/]*\.(?:md|mdx|rst|txt|adoc|asciidoc)$", _I), ChunkClass.DOC),
 ]
 
 

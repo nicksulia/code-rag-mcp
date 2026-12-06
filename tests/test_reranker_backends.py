@@ -726,6 +726,45 @@ class TestCreateRerankerAndHybridRetrieverIntegration(unittest.TestCase):
                 ["http://localhost:11434/api/generate", "http://localhost:11434/api/generate"],
             )
 
+    def test_hybrid_retriever_doc_penalty_and_doc_intent_lift(self):
+        src_chunk = _make_chunk("src_1", "src/auth.py", "verify_token")
+        doc_chunk = _make_chunk("doc_1", "docs/api-collection.json", "")
+        readme_chunk = _make_chunk("doc_2", "README.md", "Authentication")
+
+        retriever = _mock_retriever(
+            [doc_chunk, readme_chunk, src_chunk],
+            [doc_chunk, src_chunk],
+            reranker_provider="omlx",
+        )
+
+        # Code query: equal Stage-3 reranker scores -> source beats docs via doc_penalty (0.75)
+        def equal_rerank(req, timeout=None):
+            body = json.loads(req.data.decode("utf-8"))
+            return _FakeHTTPResponse(
+                {
+                    "results": [
+                        {"index": idx, "relevance_score": 0.80}
+                        for idx in range(len(body["documents"]))
+                    ]
+                }
+            )
+
+        with patch("urllib.request.urlopen", side_effect=equal_rerank):
+            code_res = retriever.search("verify authentication token", top_k=3, rerank=True)
+        code_scores = {r.chunk.chunk_id: r.score for r in code_res}
+        self.assertEqual(code_res[0].chunk.chunk_id, "src_1")
+        self.assertAlmostEqual(code_scores["src_1"], 0.80, places=5)
+        self.assertAlmostEqual(code_scores["doc_1"], 0.60, places=5)
+        self.assertAlmostEqual(code_scores["doc_2"], 0.60, places=5)
+
+        # Explicit doc-intent query: doc_penalty lifts to 1.0
+        with patch("urllib.request.urlopen", side_effect=equal_rerank):
+            doc_res = retriever.search("authentication documentation guide", top_k=3, rerank=True)
+        doc_scores = {r.chunk.chunk_id: r.score for r in doc_res}
+        self.assertAlmostEqual(doc_scores["src_1"], 0.80, places=5)
+        self.assertAlmostEqual(doc_scores["doc_1"], 0.80, places=5)
+        self.assertAlmostEqual(doc_scores["doc_2"], 0.80, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,7 +15,13 @@ class TestPathClassifier(unittest.TestCase):
         # --- spec scenarios ---
         ("tests/test_catalog.py", ChunkClass.TEST),
         ("src/context/manager.py", ChunkClass.SOURCE),  # anchoring: "context" != test
-        ("docs/latest/guide.md", ChunkClass.SOURCE),  # anchoring: "latest" != test
+        ("src/latest/guide.py", ChunkClass.SOURCE),  # anchoring: "latest" != test
+        ("docs/latest/guide.md", ChunkClass.DOC),  # docs dir -> DOC (not TEST)
+        ("docs/api/collection.json", ChunkClass.DOC),  # docs dir non-markdown -> DOC
+        ("doc/architecture.rst", ChunkClass.DOC),  # singular doc/ dir -> DOC
+        ("README.md", ChunkClass.DOC),  # root markdown doc -> DOC
+        ("CHANGELOG.txt", ChunkClass.DOC),  # prose text doc -> DOC
+        ("tests/README.md", ChunkClass.TEST),  # test precedence beats doc
         ("internal/store/mocks/mock_user_store.go", ChunkClass.NOISE),
         ("tests/mocks/test_helpers.py", ChunkClass.NOISE),  # most specific wins
         ("examples/basic_usage.py", ChunkClass.SOURCE),  # examples never demoted
