@@ -1,7 +1,7 @@
 # Change Proposal: Indexing `.github/skills/*` & Metadata Assets
 
 - **Change ID**: `06-github-skills-indexing`
-- **Author**: Antigravity Engineering
+- **Author**: Project Contributors
 - **Status**: COMPLETED
 - **Created**: 2026-08-18
 

@@ -2,104 +2,90 @@
 Command-line interface (CLI) for Multi-Repository Code RAG with Advanced Indexing.
 """
 
-import sys
-import os
 import logging
-import argparse
+import os
+import sys
 from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ..service import MultiRepoRAGService
-from ..indexer.embeddings import DEFAULT_OLLAMA_EMBEDDING_MODEL
-from ..instance_lock import InstanceLockError
-from ..server.api import start_server
+from ..ingestion.repo_manager import (
+    RelationError,
+    RepositoryOperationError,
+)
+from ..instance_lock import InstanceLockError, acquire_instance_lock
 from ..mcp.server import run_mcp_server
-from ..ingestion.repo_manager import RepositoryOperationError, safe_operation_error
+from ..server.api import (
+    DEFAULT_SERVER_PORT,
+    resolve_server_port,
+    start_server,
+)
+from ..service import (
+    MultiRepoRAGService,
+    find_legacy_v1_artifacts,
+    resolve_data_dir,
+)
+from .embedding_check import check_and_ensure_embedding_engine
+from .output import (
+    _format_bytes,
+    _print_cleanup_summary,
+    print_repository_failure,
+    print_sync_result_box,
+    render_progress_bar,
+)
+from .parser import build_parser
+from .proxy import (
+    _PROXYABLE_COMMANDS,
+    _discover_live_daemon_url,
+    _http_json_request,
+    _proxy_list,
+    _proxy_search,
+    _proxy_sync,
+    _proxy_unload,
+    _try_proxy_command,
+)
+from .runtime_startup import resolve_startup_runtime
+
+__all__ = [
+    "DEFAULT_SERVER_PORT",
+    "_PROXYABLE_COMMANDS",
+    "_discover_live_daemon_url",
+    "_format_bytes",
+    "_http_json_request",
+    "_print_cleanup_summary",
+    "_proxy_list",
+    "_proxy_search",
+    "_proxy_sync",
+    "_proxy_unload",
+    "_try_proxy_command",
+    "check_and_ensure_embedding_engine",
+    "cmd_add",
+    "cmd_cleanup",
+    "cmd_group",
+    "cmd_list",
+    "cmd_mcp",
+    "cmd_relation",
+    "cmd_search",
+    "cmd_serve",
+    "cmd_sync",
+    "cmd_unload",
+    "cmd_update",
+    "ensure_index_ready",
+    "main",
+    "print_banner",
+    "print_repository_failure",
+    "render_progress_bar",
+]
+
+_REAL_SERVICE_CLASS = MultiRepoRAGService
 
 
-def print_banner():
+def print_banner() -> None:
     print("=" * 65)
     print(" 🚀 Multi-Repository Code RAG Engine (OpenSpec Powered)")
     print("=" * 65)
 
 
-def check_and_ensure_embedding_engine(
-    service: MultiRepoRAGService, auto_pull: bool = False
-):
-    engine = service.embedding_engine
-    if hasattr(engine, "ensure_model_ready"):
-        status = engine.ensure_model_ready()
-        if status.get("ok"):
-            dim = status.get("dimension")
-            dim_text = f" (dim={dim})" if dim else " (dimension resolved on first use)"
-            print(f"✅ Ollama Embedding Model Ready: '{engine.model}'{dim_text}")
-        else:
-            if not engine.is_server_online():
-                print(
-                    f"\n⚠️  Ollama Connection Notice: Ollama server is offline at {engine.host}"
-                )
-                print(
-                    f"   Using built-in syntax-weighted offline encoder until Ollama is started (`ollama serve`).\n"
-                )
-            elif status.get("can_pull"):
-                print(
-                    f"\n⚠️  Ollama Model Notice: '{engine.model}' is not installed in local Ollama."
-                )
-                should_pull = auto_pull
-                if not should_pull and sys.stdin.isatty():
-                    try:
-                        ans = (
-                            input(
-                                f"   Would you like to pull '{engine.model}' now? [Y/n]: "
-                            )
-                            .strip()
-                            .lower()
-                        )
-                        should_pull = ans in ("", "y", "yes")
-                    except (KeyboardInterrupt, EOFError):
-                        should_pull = False
-
-                if should_pull:
-                    print(f"📥 Pulling '{engine.model}' from Ollama library...")
-
-                    def pull_progress(msg, completed, total):
-                        if total > 0:
-                            pct = int((completed / total) * 100)
-                            mb_c = completed / (1024 * 1024)
-                            mb_t = total / (1024 * 1024)
-                            sys.stdout.write(
-                                f"\r   [{pct:3d}%] {msg}: {mb_c:.1f} MB / {mb_t:.1f} MB"
-                            )
-                            sys.stdout.flush()
-                        else:
-                            sys.stdout.write(f"\r   {msg:<60}")
-                            sys.stdout.flush()
-
-                    ok = engine.pull_model(progress_callback=pull_progress)
-                    print()
-                    if ok:
-                        print(f"✅ Successfully downloaded '{engine.model}'!\n")
-                    else:
-                        print(
-                            f"❌ Failed to download '{engine.model}'. Using offline fallback encoder.\n"
-                        )
-                else:
-                    print(
-                        f"   To download later, run: "
-                        f"`{status.get('pull_command', f'ollama pull {engine.model}')}`\n"
-                    )
-
-
-def print_repository_failure(error: Exception, repo_id=None, configuration_operation=False):
-    safe = safe_operation_error(error, repo_id)
-    context = f" [{safe.code}" + (f", {safe.phase}" if safe.phase else "") + "]"
-    print(f"❌ Repository operation failed{context}: {safe}", file=sys.stderr)
-    if configuration_operation and safe.config_saved is True:
-        print("   Configuration saved; execution failed. Find the saved entry in the catalog to correct or retry it.", file=sys.stderr)
-    elif configuration_operation and safe.config_saved is False:
-        print("   Configuration was not saved.", file=sys.stderr)
-
-
-def cmd_add(service: MultiRepoRAGService, args) -> int:
+def cmd_add(service: MultiRepoRAGService, args: Any) -> int:
     print("Registering repository...")
     try:
         repo = service.add_repository(
@@ -109,7 +95,9 @@ def cmd_add(service: MultiRepoRAGService, args) -> int:
             url_or_path=args.path,
             branch=args.branch,
             auto_sync=not args.no_sync,
-            assignment={"ssh_key_id": args.ssh_key} if getattr(args, "ssh_key", None) is not None else None,
+            assignment={"ssh_key_id": args.ssh_key}
+            if getattr(args, "ssh_key", None) is not None
+            else None,
         )
     except Exception as error:
         print_repository_failure(error, configuration_operation=True)
@@ -121,22 +109,110 @@ def cmd_add(service: MultiRepoRAGService, args) -> int:
     return 0
 
 
-def render_progress_bar(current: int, total: int, filename: str, phase: str):
-    if total <= 0:
-        return
-    pct = int((current / total) * 100)
-    bar_width = 30
-    filled = int(bar_width * (current / total))
-    bar = "█" * filled + "░" * (bar_width - filled)
+def _prompt_sync_repo(
+    service: MultiRepoRAGService, repos: List[Any]
+) -> Tuple[Optional[str], bool]:
+    print("\n" + "=" * 65)
+    print(" 🔄 Interactive Multi-Repository Synchronizer")
+    print("=" * 65)
+    print(f" Embedding Engine : {service.embedding_engine.__class__.__name__}")
+    if hasattr(service.embedding_engine, "model"):
+        print(f" Model Target     : {service.embedding_engine.model}")
+    print(f" Target Dimension : {service.embedding_engine.dimension} dims")
+    print("-" * 65)
+    print("Available Repositories:")
+    for idx, r in enumerate(repos, start=1):
+        print(
+            f"  [{idx}] {r.repo_id:<30} ({r.total_files} files, {r.total_chunks} chunks)"
+        )
+    print(f"  [{len(repos) + 1}] 🚀 Sync All Repositories")
+    print("=" * 65)
+    try:
+        choice = input(
+            f"Select repository to sync [1-{len(repos) + 1}] (default: {len(repos) + 1}): "
+        ).strip()
+        if choice == "" or choice == str(len(repos) + 1):
+            return None, True
+        choice_idx = int(choice) - 1
+        if 0 <= choice_idx < len(repos):
+            return repos[choice_idx].repo_id, True
+        print("❌ Invalid repository selection.", file=sys.stderr)
+        return None, False
+    except (KeyboardInterrupt, EOFError, ValueError):
+        print("\nAborted.")
+        return None, False
 
-    clean_fn = filename if len(filename) < 40 else "..." + filename[-37:]
-    sys.stdout.write(f"\r  [{bar}] {pct:3d}% ({current}/{total}) | {clean_fn:<40}")
-    sys.stdout.flush()
-    if current >= total and phase == "index":
-        sys.stdout.write("\n")
+
+def _resolve_sync_targets(
+    service: MultiRepoRAGService, repos: List[Any], target_repo_id: Optional[str]
+) -> Optional[List[Any]]:
+    if not target_repo_id:
+        return repos
+    try:
+        resolved = service.resolve_repo_ids([target_repo_id])
+        matched_repo = (
+            service.repo_manager.get_repo(resolved[0])
+            if resolved
+            else service.repo_manager.get_repo(target_repo_id)
+        )
+    except Exception as error:
+        print_repository_failure(error)
+        return None
+    if not matched_repo:
+        print_repository_failure(RepositoryOperationError("repository_not_found"))
+        return None
+    return [matched_repo]
 
 
-def cmd_sync(service: MultiRepoRAGService, args) -> int:
+def _sync_single_repo(service: MultiRepoRAGService, repo: Any, args: Any) -> bool:
+    print(f"\n⚡ Indexing: {repo.repo_id}")
+    try:
+        model_name = getattr(service.embedding_engine, "model", "subword")
+        print(f"   Model: {model_name} (dim={service.embedding_engine.dimension})")
+        res = service.sync_repository(
+            repo_id=repo.repo_id,
+            force=getattr(args, "force", False),
+            progress_callback=render_progress_bar,
+            local_only=getattr(args, "local_only", False),
+        )
+        print_sync_result_box(repo.repo_id, res, repo.total_files)
+        return True
+    except Exception as error:
+        print(f"\nRepository: {repo.repo_id}", file=sys.stderr)
+        print_repository_failure(error, repo.repo_id)
+        return False
+
+
+def _select_sync_repo_id(
+    service: MultiRepoRAGService, repos: list[Any], args: Any
+) -> tuple[str | None, bool]:
+    sync_all_flag = getattr(args, "all", False) or args.repo_id in ("all", "*")
+    target_repo_id = None if sync_all_flag else args.repo_id
+    should_prompt = not sync_all_flag and (
+        getattr(args, "interactive", False)
+        or (not target_repo_id and sys.stdin.isatty())
+    )
+    if should_prompt:
+        return _prompt_sync_repo(service, repos)
+    return target_repo_id, True
+
+
+def _run_sync_loop(
+    service: MultiRepoRAGService, target_list: list[Any], args: Any
+) -> int:
+    succeeded = failed = 0
+    for r in target_list:
+        if not r:
+            continue
+        if _sync_single_repo(service, r, args):
+            succeeded += 1
+        else:
+            failed += 1
+    print(f"\nResults: {succeeded} succeeded, {failed} failed.")
+    return 1 if failed else 0
+
+
+def cmd_sync(service: MultiRepoRAGService, args: Any) -> int:
     try:
         repos = service.list_repositories()
     except Exception as error:
@@ -148,107 +224,17 @@ def cmd_sync(service: MultiRepoRAGService, args) -> int:
         )
         return 1 if args.repo_id not in (None, "all", "*") else 0
 
-    target_repo_id = (
-        None
-        if (getattr(args, "all", False) or args.repo_id in ("all", "*"))
-        else args.repo_id
-    )
-    sync_all_flag = getattr(args, "all", False) or args.repo_id in ("all", "*")
+    target_repo_id, ok = _select_sync_repo_id(service, repos, args)
+    if not ok:
+        return 1
 
-    # Interactive prompt if requested or if no repo_id was provided (unless --all was specified)
-    if not sync_all_flag and (
-        getattr(args, "interactive", False)
-        or (not target_repo_id and sys.stdin.isatty())
-    ):
-        print("\n" + "=" * 65)
-        print(" 🔄 Interactive Multi-Repository Synchronizer")
-        print("=" * 65)
-        print(f" Embedding Engine : {service.embedding_engine.__class__.__name__}")
-        if hasattr(service.embedding_engine, "model"):
-            print(f" Model Target     : {service.embedding_engine.model}")
-        print(f" Target Dimension : {service.embedding_engine.dimension} dims")
-        print("-" * 65)
-        print("Available Repositories:")
-        for idx, r in enumerate(repos, start=1):
-            print(
-                f"  [{idx}] {r.repo_id:<30} ({r.total_files} files, {r.total_chunks} chunks)"
-            )
-        print(f"  [{len(repos) + 1}] 🚀 Sync All Repositories")
-        print("=" * 65)
-
-        try:
-            choice = input(
-                f"Select repository to sync [1-{len(repos) + 1}] (default: {len(repos) + 1}): "
-            ).strip()
-            if choice == "" or choice == str(len(repos) + 1):
-                target_repo_id = None
-            else:
-                choice_idx = int(choice) - 1
-                if 0 <= choice_idx < len(repos):
-                    target_repo_id = repos[choice_idx].repo_id
-                else:
-                    print("❌ Invalid repository selection.", file=sys.stderr)
-                    return 1
-        except (KeyboardInterrupt, EOFError, ValueError):
-            print("\nAborted.")
-            return 1
-
-    if target_repo_id:
-        try:
-            resolved = service.resolve_repo_ids([target_repo_id])
-            matched_repo = (
-                service.repo_manager.get_repo(resolved[0])
-                if resolved
-                else service.repo_manager.get_repo(target_repo_id)
-            )
-        except Exception as error:
-            print_repository_failure(error)
-            return 1
-        if not matched_repo:
-            print_repository_failure(RepositoryOperationError("repository_not_found"))
-            return 1
-        target_list = [matched_repo]
-    else:
-        target_list = repos
-
-    succeeded = failed = 0
-    for r in target_list:
-        if not r:
-            continue
-        print(f"\n⚡ Indexing: {r.repo_id}")
-        try:
-            print(
-                f"   Model: {getattr(service.embedding_engine, 'model', 'subword')} (dim={service.embedding_engine.dimension})"
-            )
-            res = service.sync_repository(
-                repo_id=r.repo_id,
-                force=getattr(args, "force", False),
-                progress_callback=render_progress_bar,
-                local_only=getattr(args, "local_only", False),
-            )
-            label = "Checkout Indexed (no remote update)" if res["status"] == "indexed_local" else "Sync Complete"
-            print("\n┌────────────────────────────────────────────────────────────┐")
-            print(f"│ ✅ {label}: {r.repo_id}")
-            print("├────────────────────────────────────────────────────────────┤")
-            print(
-                f"│ 📦 Files Indexed   : {res['added_files'] + res['modified_files']} updated / {r.total_files} total files{' ':<16}│"
-            )
-            print(
-                f"│ 🧩 Code Chunks     : {res['total_chunks']} chunks (dim={res['embedding_dimension']}){' ':<24}│"
-            )
-            print(f"│ 🕸️ Extracted Symbols: {res['total_symbols']} symbols{' ':<31}│")
-            print(f"│ ⏱️ Elapsed Time    : {res['elapsed_seconds']}s{' ':<38}│")
-            print("└────────────────────────────────────────────────────────────┘")
-            succeeded += 1
-        except Exception as error:
-            failed += 1
-            print(f"\nRepository: {r.repo_id}", file=sys.stderr)
-            print_repository_failure(error, r.repo_id)
-    print(f"\nResults: {succeeded} succeeded, {failed} failed.")
-    return 1 if failed else 0
+    target_list = _resolve_sync_targets(service, repos, target_repo_id)
+    if target_list is None:
+        return 1
+    return _run_sync_loop(service, target_list, args)
 
 
-def cmd_list(service: MultiRepoRAGService, args):
+def cmd_list(service: MultiRepoRAGService, args: Any) -> None:
     repos = service.list_repositories()
     if not repos:
         print("No repositories registered.")
@@ -266,10 +252,7 @@ def cmd_list(service: MultiRepoRAGService, args):
     print("-" * 75)
 
 
-from ..ingestion.repo_manager import RelationError
-
-
-def ensure_index_ready(service: MultiRepoRAGService):
+def ensure_index_ready(service: MultiRepoRAGService) -> None:
     """Runs the automatic re-embed when the configured model changed."""
     stale = service.get_stale_repo_ids()
     if not stale:
@@ -282,50 +265,21 @@ def ensure_index_ready(service: MultiRepoRAGService):
     print("\n✅ Dense index rebuilt.\n")
 
 
-def cmd_search(service: MultiRepoRAGService, args):
-    print(f'🔍 Searching codebases for: "{args.query}" (BM25F + Multi-Vector)...\n')
-    ensure_index_ready(service)
-    repo_ids = [args.repo] if args.repo else None
-    groups = args.group
-    expand = args.expand
-    expand_depth = args.expand_depth
-
-    try:
-        scope = service.resolve_scope(
-            repo_ids=repo_ids, groups=groups, expand=expand, expand_depth=expand_depth
-        )
-        if groups or (expand and expand != "none"):
-            primary_str = ", ".join(scope.primary) if scope.primary else "all"
-            expanded_str = (
-                ", ".join(
-                    [
-                        f"{k} ({v.direction}, {v.hops}h)"
-                        for k, v in scope.expanded.items()
-                    ]
-                )
-                if scope.expanded
-                else "none"
-            )
-            print(f"🎯 Resolved Scope:")
-            print(f"   Primary Repos  : {primary_str}")
-            print(f"   Expanded Repos : {expanded_str}\n")
-
-        results = service.search(
-            args.query,
-            repo_ids=repo_ids,
-            groups=groups,
-            expand=expand,
-            expand_depth=expand_depth,
-            top_k=args.top_k,
-        )
-    except RelationError as e:
-        print(f"❌ Relation error: {e}")
-        sys.exit(1)
-
-    if not results:
-        print("No results found.")
+def _print_search_scope(scope: Any, groups: Any, expand: Any) -> None:
+    if not (groups or (expand and expand != "none")):
         return
+    primary_str = ", ".join(scope.primary) if scope.primary else "all"
+    expanded_str = (
+        ", ".join(f"{k} ({v.direction}, {v.hops}h)" for k, v in scope.expanded.items())
+        if scope.expanded
+        else "none"
+    )
+    print("🎯 Resolved Scope:")
+    print(f"   Primary Repos  : {primary_str}")
+    print(f"   Expanded Repos : {expanded_str}\n")
 
+
+def _print_search_results(results: List[Any]) -> None:
     for idx, r in enumerate(results, start=1):
         c = r.chunk
         sym_str = f" > {c.symbol_name}" if c.symbol_name else ""
@@ -346,112 +300,184 @@ def cmd_search(service: MultiRepoRAGService, args):
         print()
 
 
-def cmd_group(service: MultiRepoRAGService, args):
+def cmd_search(service: MultiRepoRAGService, args: Any) -> None:
+    print(f'🔍 Searching codebases for: "{args.query}" (BM25F + Multi-Vector)...\n')
+    ensure_index_ready(service)
+    repo_ids = [args.repo] if args.repo else None
+    try:
+        scope = service.resolve_scope(
+            repo_ids=repo_ids,
+            groups=args.group,
+            expand=args.expand,
+            expand_depth=args.expand_depth,
+        )
+        _print_search_scope(scope, args.group, args.expand)
+        results = service.search(
+            args.query,
+            repo_ids=repo_ids,
+            groups=args.group,
+            expand=args.expand,
+            expand_depth=args.expand_depth,
+            top_k=args.top_k,
+        )
+    except RelationError as e:
+        print(f"❌ Relation error: {e}")
+        sys.exit(1)
+
+    if not results:
+        print("No results found.")
+        return
+    _print_search_results(results)
+
+
+def _cmd_group_list(service: MultiRepoRAGService, args: Any) -> None:
+    groups = service.repo_manager.list_groups()
+    if not groups:
+        print("No repository groups configured.")
+        return
+    print(f"\nRepository Groups ({len(groups)}):")
+    print("-" * 65)
+    for g in groups:
+        members_str = ", ".join(g.members) if g.members else "(no members)"
+        print(f"🏷️  {g.name:<20} : {members_str}")
+    print("-" * 65)
+
+
+def _cmd_group_create(service: MultiRepoRAGService, args: Any) -> None:
+    repos = service.resolve_repo_ids(args.repos or []) or []
+    g = service.repo_manager.create_group(args.name, repos)
+    print(f"✅ Created group '{g.name}' with members: {g.members}")
+
+
+def _cmd_group_delete(service: MultiRepoRAGService, args: Any) -> None:
+    if service.repo_manager.delete_group(args.name):
+        print(f"✅ Deleted group '{args.name}'")
+        return
+    print(f"❌ Group '{args.name}' not found")
+    sys.exit(1)
+
+
+def _cmd_group_add(service: MultiRepoRAGService, args: Any) -> None:
+    repos = service.resolve_repo_ids(args.repos) or []
+    g = service.repo_manager.add_repos_to_group(args.name, repos)
+    print(f"✅ Added {repos} to group '{g.name}'. Current members: {g.members}")
+
+
+def _cmd_group_remove(service: MultiRepoRAGService, args: Any) -> None:
+    repos = service.resolve_repo_ids(args.repos) or []
+    for r in repos:
+        service.repo_manager.remove_repo_from_group(args.name, r)
+    g = service.repo_manager.get_group(args.name)
+    print(
+        f"✅ Removed {repos} from group '{args.name}'. Current members: {g.members if g else []}"
+    )
+
+
+def _cmd_group_show(service: MultiRepoRAGService, args: Any) -> None:
+    members = service.repo_manager.get_group_members(args.name)
+    print(
+        f"Group '{args.name}' members ({len(members)}): {', '.join(members) if members else 'None'}"
+    )
+
+
+_GROUP_HANDLERS: Dict[str, Callable[[MultiRepoRAGService, Any], None]] = {
+    "create": _cmd_group_create,
+    "delete": _cmd_group_delete,
+    "add": _cmd_group_add,
+    "remove": _cmd_group_remove,
+    "show": _cmd_group_show,
+}
+
+
+def cmd_group(service: MultiRepoRAGService, args: Any) -> None:
     action = args.group_action
     if not action or action == "list":
-        groups = service.repo_manager.list_groups()
-        if not groups:
-            print("No repository groups configured.")
-            return
-        print(f"\nRepository Groups ({len(groups)}):")
-        print("-" * 65)
-        for g in groups:
-            members_str = ", ".join(g.members) if g.members else "(no members)"
-            print(f"🏷️  {g.name:<20} : {members_str}")
-        print("-" * 65)
+        _cmd_group_list(service, args)
         return
-
+    handler = _GROUP_HANDLERS.get(action)
+    if handler is None:
+        return
     try:
-        if action == "create":
-            repos = service.resolve_repo_ids(args.repos or []) or []
-            g = service.repo_manager.create_group(args.name, repos)
-            print(f"✅ Created group '{g.name}' with members: {g.members}")
-
-        elif action == "delete":
-            ok = service.repo_manager.delete_group(args.name)
-            if ok:
-                print(f"✅ Deleted group '{args.name}'")
-            else:
-                print(f"❌ Group '{args.name}' not found")
-                sys.exit(1)
-
-        elif action == "add":
-            repos = service.resolve_repo_ids(args.repos) or []
-            g = service.repo_manager.add_repos_to_group(args.name, repos)
-            print(f"✅ Added {repos} to group '{g.name}'. Current members: {g.members}")
-
-        elif action == "remove":
-            repos = service.resolve_repo_ids(args.repos) or []
-            for r in repos:
-                service.repo_manager.remove_repo_from_group(args.name, r)
-            g = service.repo_manager.get_group(args.name)
-            print(
-                f"✅ Removed {repos} from group '{args.name}'. Current members: {g.members if g else []}"
-            )
-
-        elif action == "show":
-            members = service.repo_manager.get_group_members(args.name)
-            print(
-                f"Group '{args.name}' members ({len(members)}): {', '.join(members) if members else 'None'}"
-            )
+        handler(service, args)
     except RelationError as e:
         print(f"❌ Relation error: {e}")
         sys.exit(1)
 
 
-def cmd_relation(service: MultiRepoRAGService, args):
+def _cmd_relation_list(service: MultiRepoRAGService, args: Any) -> None:
+    repos = service.list_repositories()
+    print("\nRepository Dependency Relations:")
+    print("-" * 65)
+    found = False
+    for r in repos:
+        deps = service.repo_manager.get_dependencies(r.repo_id)
+        if deps:
+            found = True
+            print(f"🔗 {r.repo_id} -> depends on -> {', '.join(deps)}")
+    if not found:
+        print("No dependency relations declared.")
+    print("-" * 65)
+
+
+def _cmd_relation_add(service: MultiRepoRAGService, args: Any) -> None:
+    repo = (service.resolve_repo_ids([args.repo]) or [args.repo])[0]
+    dep = (service.resolve_repo_ids([args.depends_on]) or [args.depends_on])[0]
+    service.repo_manager.add_dependency(repo, dep)
+    print(f"✅ Added dependency: {repo} -> depends on -> {dep}")
+
+
+def _cmd_relation_remove(service: MultiRepoRAGService, args: Any) -> None:
+    repo = (service.resolve_repo_ids([args.repo]) or [args.repo])[0]
+    dep = (service.resolve_repo_ids([args.depends_on]) or [args.depends_on])[0]
+    if service.repo_manager.remove_dependency(repo, dep):
+        print(f"✅ Removed dependency: {repo} -> {dep}")
+        return
+    print(f"❌ Dependency edge {repo} -> {dep} not found")
+    sys.exit(1)
+
+
+def _cmd_relation_show(service: MultiRepoRAGService, args: Any) -> None:
+    repo = (service.resolve_repo_ids([args.repo]) or [args.repo])[0]
+    rel = service.repo_manager.get_repo_relations(repo)
+    print(f"\nRelations for repository '{repo}':")
+    print(f"  🏷️ Groups       : {', '.join(rel['groups']) if rel['groups'] else 'None'}")
+    print(
+        f"  🔗 Depends on   : {', '.join(rel['dependencies']) if rel['dependencies'] else 'None'}"
+    )
+    print(
+        f"  👥 Dependents   : {', '.join(rel['dependents']) if rel['dependents'] else 'None'}\n"
+    )
+
+
+_RELATION_HANDLERS: Dict[str, Callable[[MultiRepoRAGService, Any], None]] = {
+    "add": _cmd_relation_add,
+    "remove": _cmd_relation_remove,
+    "show": _cmd_relation_show,
+}
+
+
+def cmd_relation(service: MultiRepoRAGService, args: Any) -> None:
     action = args.relation_action
     if not action or action == "list":
-        repos = service.list_repositories()
-        print("\nRepository Dependency Relations:")
-        print("-" * 65)
-        found = False
-        for r in repos:
-            deps = service.repo_manager.get_dependencies(r.repo_id)
-            if deps:
-                found = True
-                print(f"🔗 {r.repo_id} -> depends on -> {', '.join(deps)}")
-        if not found:
-            print("No dependency relations declared.")
-        print("-" * 65)
+        _cmd_relation_list(service, args)
         return
-
+    handler = _RELATION_HANDLERS.get(action)
+    if handler is None:
+        return
     try:
-        if action == "add":
-            repo = (service.resolve_repo_ids([args.repo]) or [args.repo])[0]
-            dep = (service.resolve_repo_ids([args.depends_on]) or [args.depends_on])[0]
-            service.repo_manager.add_dependency(repo, dep)
-            print(f"✅ Added dependency: {repo} -> depends on -> {dep}")
-
-        elif action == "remove":
-            repo = (service.resolve_repo_ids([args.repo]) or [args.repo])[0]
-            dep = (service.resolve_repo_ids([args.depends_on]) or [args.depends_on])[0]
-            ok = service.repo_manager.remove_dependency(repo, dep)
-            if ok:
-                print(f"✅ Removed dependency: {repo} -> {dep}")
-            else:
-                print(f"❌ Dependency edge {repo} -> {dep} not found")
-                sys.exit(1)
-
-        elif action == "show":
-            repo = (service.resolve_repo_ids([args.repo]) or [args.repo])[0]
-            rel = service.repo_manager.get_repo_relations(repo)
-            print(f"\nRelations for repository '{repo}':")
-            print(
-                f"  🏷️ Groups       : {', '.join(rel['groups']) if rel['groups'] else 'None'}"
-            )
-            print(
-                f"  🔗 Depends on   : {', '.join(rel['dependencies']) if rel['dependencies'] else 'None'}"
-            )
-            print(
-                f"  👥 Dependents   : {', '.join(rel['dependents']) if rel['dependents'] else 'None'}\n"
-            )
+        handler(service, args)
     except RelationError as e:
         print(f"❌ Relation error: {e}")
         sys.exit(1)
 
 
-def cmd_serve(service: MultiRepoRAGService, args):
+def cmd_serve(service: MultiRepoRAGService, args: Any) -> int:
+    try:
+        port = resolve_server_port(getattr(args, "port", None))
+    except ValueError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+
     check_and_ensure_embedding_engine(
         service, auto_pull=getattr(args, "auto_pull", False)
     )
@@ -465,14 +491,17 @@ def cmd_serve(service: MultiRepoRAGService, args):
             f"belongs behind TLS or an SSH tunnel.",
             file=sys.stderr,
         )
-    print(f"\n🚀 Starting Multi-Repository Code RAG Server...")
-    print(f"   Web Dashboard: http://{args.host}:{args.port}")
-    print(f"   REST API:      http://{args.host}:{args.port}/api/v1")
-    print(f"   MCP endpoint:  http://{args.host}:{args.port}/mcp")
+    authority = f"[{args.host}]" if ":" in args.host else args.host
+    print("\n🚀 Starting Multi-Repository Code RAG Server...")
+    print(f"   Web Dashboard: http://{authority}:{port}")
+    print(f"   REST API:      http://{authority}:{port}/api/v1")
+    print(f"   MCP endpoint:  http://{authority}:{port}/mcp")
     state = service.embedding_runtime_state()
+    provider_label = getattr(service, "embedding_provider", "subword")
+    model_label = getattr(service.embedding_engine, "model", None) or provider_label
     print(
-        f"   Embedding:     {getattr(service.embedding_engine, 'model', 'subword')} "
-        f"(loaded on demand, policy: {state['policy']['mode']})"
+        f"   Embedding:     {model_label} "
+        f"(provider: {provider_label}, policy: {state['policy']['mode']})"
     )
     stale = service.get_stale_repo_ids()
     if stale:
@@ -480,12 +509,17 @@ def cmd_serve(service: MultiRepoRAGService, args):
             f"   ♻️  Embedding model changed: {len(stale)} repository(ies) will be "
             f"re-embedded on the first search."
         )
-    print(f"   Press Ctrl+C to stop.\n")
+    print("   Press Ctrl+C to stop.\n")
 
-    start_server(service, host=args.host, port=args.port, mcp_token=mcp_token)
+    try:
+        start_server(service, host=args.host, port=port, mcp_token=mcp_token)
+    except OSError as exc:
+        print(f"❌ {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
-def cmd_update(service: MultiRepoRAGService, args) -> int:
+def cmd_update(service: MultiRepoRAGService, args: Any) -> int:
     print("🔄 Updating repository...")
     try:
         res = service.update_repository(
@@ -494,8 +528,13 @@ def cmd_update(service: MultiRepoRAGService, args) -> int:
             branch=args.branch,
             name=args.name,
             auto_sync=not args.no_sync,
-            assignment=({"ssh_key_id": None} if getattr(args, "system_ssh", False)
-                        else {"ssh_key_id": args.ssh_key} if getattr(args, "ssh_key", None) is not None else None),
+            assignment=(
+                {"ssh_key_id": None}
+                if getattr(args, "system_ssh", False)
+                else {"ssh_key_id": args.ssh_key}
+                if getattr(args, "ssh_key", None) is not None
+                else None
+            ),
         )
         repo_data = res["repo"]
         print(f"✅ Repository '{repo_data['repo_id']}' updated successfully!")
@@ -515,8 +554,62 @@ def cmd_update(service: MultiRepoRAGService, args) -> int:
         return 1
 
 
-def cmd_unload(service: MultiRepoRAGService, args):
-    print("🧹 Unloading models from Ollama / GPU VRAM...")
+def _run_direct_cleanup(
+    data_dir: Optional[str], dry_run: bool, allow_multi_instance: bool
+) -> int:
+    """Execute legacy v1 cleanup against *data_dir* under instance lock."""
+    resolved_dir = resolve_data_dir(data_dir)
+    try:
+        lock = acquire_instance_lock(
+            resolved_dir, allow_multi_instance=allow_multi_instance
+        )
+    except InstanceLockError as exc:
+        print(f"❌ {exc}")
+        return 1
+    try:
+        candidates = find_legacy_v1_artifacts(resolved_dir)
+        if dry_run:
+            summary: Dict[str, Any] = {
+                "dry_run": True,
+                "candidates": candidates,
+                "removed": [],
+                "reclaimed_bytes": sum(int(c["size_bytes"]) for c in candidates),
+            }
+        else:
+            removed = []
+            reclaimed_bytes = 0
+            for item in candidates:
+                try:
+                    Path(item["path"]).unlink()
+                    removed.append(item)
+                    reclaimed_bytes += int(item["size_bytes"])
+                except OSError as exc:
+                    logging.getLogger("rag.cli").warning(
+                        "Could not remove legacy v1 artifact '%s': %s",
+                        item["path"],
+                        exc,
+                    )
+            summary = {
+                "dry_run": False,
+                "candidates": candidates,
+                "removed": removed,
+                "reclaimed_bytes": reclaimed_bytes,
+            }
+        return _print_cleanup_summary(summary, dry_run=dry_run)
+    finally:
+        lock.release()
+
+
+def cmd_cleanup(service: MultiRepoRAGService, args: Any) -> int:
+    dry_run = bool(getattr(args, "dry_run", False))
+    res = service.cleanup_legacy_artifacts(dry_run=dry_run) or {}
+    return _print_cleanup_summary(res, dry_run=dry_run)
+
+
+def cmd_unload(service: MultiRepoRAGService, args: Any) -> None:
+    provider = getattr(service, "embedding_provider", None)
+    provider_label = f" ({provider})" if provider else ""
+    print(f"🧹 Unloading embedding models{provider_label}...")
     res = service.unload_models()
     if res.get("busy"):
         print(
@@ -527,263 +620,132 @@ def cmd_unload(service: MultiRepoRAGService, args):
     print("✅ Model unload complete:", res)
 
 
-def cmd_mcp(service: MultiRepoRAGService, args):
+def cmd_mcp(service: MultiRepoRAGService, args: Any) -> None:
     run_mcp_server(data_dir=service.data_dir)
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Multi-Repository Code RAG CLI with Advanced Indexing"
+def _configure_logging(args: Any) -> None:
+    is_debug = (
+        args.verbose
+        or args.debug
+        or os.environ.get("VERBOSE")
+        or os.environ.get("LOG_LEVEL") == "DEBUG"
     )
-    parser.add_argument(
-        "--data-dir", default="./data", help="Directory for index databases"
-    )
-    parser.add_argument(
-        "-v", "--verbose", action="store_true", help="Enable verbose debug logging"
-    )
-    parser.add_argument("--debug", action="store_true", help="Alias for --verbose")
-    parser.add_argument(
-        "--embedding-provider",
-        choices=["ollama", "subword", "unsloth", "vllm", "gemini", "openai"],
-        default="ollama",
-        help="Pluggable embedding provider (default: ollama)",
-    )
-    parser.add_argument(
-        "--embedding-model",
-        default=None,
-        help=f"Embedding model name (default: {DEFAULT_OLLAMA_EMBEDDING_MODEL}, "
-        f"or $OLLAMA_EMBEDDING_MODEL)",
-    )
-    parser.add_argument(
-        "--keep-alive",
-        default=None,
-        help="Embedding model residency: '0' (release immediately), a duration "
-        "like '30s'/'5m' (idle grace, default 30s), or 'always' to keep it resident. "
-        "Overrides $EMBEDDING_KEEP_ALIVE.",
-    )
-    parser.add_argument(
-        "--allow-multi-instance",
-        action="store_true",
-        help="Warn instead of failing when another instance already owns the data directory",
-    )
-    parser.add_argument(
-        "--auto-pull",
-        action="store_true",
-        help="Automatically pull missing Ollama embedding models without interactive prompt",
-    )
-    parser.add_argument(
-        "--ollama-host",
-        default=None,
-        help="Ollama server host (default: http://localhost:11434)",
-    )
-    subparsers = parser.add_subparsers(dest="command", help="Available commands")
-
-    # add
-    p_add = subparsers.add_parser("add", help="Register a repository")
-    p_add.add_argument("repo_id", help="Unique repository ID")
-    p_add.add_argument("path", help="Local directory path or git URL")
-    p_add.add_argument("--name", help="Display name")
-    p_add.add_argument("--type", choices=["local", "git"], default="local")
-    p_add.add_argument("--branch", default="main")
-    p_add.add_argument("--no-sync", action="store_true", help="Do not sync immediately")
-    p_add.add_argument("--ssh-key", help="Machine-local SSH profile ID (SSH Git remotes only)")
-
-    # update
-    p_update = subparsers.add_parser(
-        "update", help="Update repository branch, URL/path, or display name"
-    )
-    p_update.add_argument("repo_id", help="Repository ID to update")
-    p_update.add_argument("--branch", "-b", help="New Git branch to switch to")
-    p_update.add_argument("--url", "-u", help="New Git remote URL or local path")
-    p_update.add_argument("--name", "-n", help="New display name")
-    authentication = p_update.add_mutually_exclusive_group()
-    authentication.add_argument("--ssh-key", help="Assign a machine-local SSH profile ID")
-    authentication.add_argument("--system-ssh", action="store_true", help="Clear the assignment and use inherited system SSH")
-    p_update.add_argument(
-        "--no-sync",
-        action="store_true",
-        help="Skip automatic synchronization after update",
+    logging.basicConfig(
+        level=logging.DEBUG if is_debug else logging.INFO,
+        format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
+        datefmt="%H:%M:%S",
     )
 
-    # sync
-    p_sync = subparsers.add_parser("sync", help="Synchronize repository")
-    p_sync.add_argument(
-        "repo_id",
-        nargs="?",
-        help="Repo ID to sync (or 'all' / omit for interactive/all)",
-    )
-    p_sync.add_argument(
-        "-a",
-        "--all",
-        action="store_true",
-        help="Synchronize all registered repositories",
-    )
-    p_sync.add_argument(
-        "-i",
-        "--interactive",
-        action="store_true",
-        help="Launch interactive repository selector menu",
-    )
-    p_sync.add_argument(
-        "-f", "--force", action="store_true", help="Force full re-indexing of all files"
-    )
-    p_sync.add_argument(
-        "--local-only", action="store_true",
-        help="Index an existing Git checkout without remote access or branch changes",
-    )
-    p_sync.add_argument(
-        "--auto-pull",
-        action="store_true",
-        help="Automatically pull Ollama model if missing",
-    )
 
-    # list
-    subparsers.add_parser("list", help="List registered repositories")
+def _resolve_service_runtime(args: Any) -> Dict[str, Any]:
+    if args.command == "serve":
+        try:
+            args.port = resolve_server_port(args.port)
+        except ValueError as exc:
+            print(f"❌ {exc}", file=sys.stderr)
+            sys.exit(1)
+        return resolve_startup_runtime(args, data_dir=args.data_dir)
+    provider = (
+        (args.embedding_provider or os.environ.get("EMBEDDING_PROVIDER") or "ollama")
+        .strip()
+        .lower()
+    )
+    return {
+        "provider": provider,
+        "model": args.embedding_model,
+        "omlx_host": getattr(args, "omlx_host", None),
+        "ollama_host": getattr(args, "ollama_host", None),
+        "managed_process": None,
+    }
 
-    # group
-    p_group = subparsers.add_parser("group", help="Manage repository groups")
-    p_group_sub = p_group.add_subparsers(dest="group_action", help="Group actions")
-    p_group_sub.add_parser("list", help="List all repository groups")
-    p_g_create = p_group_sub.add_parser("create", help="Create a repository group")
-    p_g_create.add_argument("name", help="Group name")
-    p_g_create.add_argument("--repos", nargs="*", help="Initial repository members")
-    p_g_del = p_group_sub.add_parser("delete", help="Delete a repository group")
-    p_g_del.add_argument("name", help="Group name to delete")
-    p_g_add = p_group_sub.add_parser("add", help="Add repositories to a group")
-    p_g_add.add_argument("name", help="Group name")
-    p_g_add.add_argument("repos", nargs="+", help="Repository IDs to add")
-    p_g_rem = p_group_sub.add_parser("remove", help="Remove repositories from a group")
-    p_g_rem.add_argument("name", help="Group name")
-    p_g_rem.add_argument("repos", nargs="+", help="Repository IDs to remove")
-    p_g_show = p_group_sub.add_parser("show", help="Show members of a group")
-    p_g_show.add_argument("name", help="Group name")
 
-    # relation
-    p_rel = subparsers.add_parser(
-        "relation", help="Manage repository dependencies and relations"
-    )
-    p_rel_sub = p_rel.add_subparsers(dest="relation_action", help="Relation actions")
-    p_rel_sub.add_parser("list", help="List all declared repository dependencies")
-    p_r_add = p_rel_sub.add_parser(
-        "add", help="Declare a dependency between repositories"
-    )
-    p_r_add.add_argument("repo", help="Dependent repository (source)")
-    p_r_add.add_argument("depends_on", help="Dependency target repository")
-    p_r_rem = p_rel_sub.add_parser(
-        "remove", help="Remove a dependency between repositories"
-    )
-    p_r_rem.add_argument("repo", help="Dependent repository (source)")
-    p_r_rem.add_argument("depends_on", help="Dependency target repository")
-    p_r_show = p_rel_sub.add_parser("show", help="Show all relations for a repository")
-    p_r_show.add_argument("repo", help="Repository ID")
+def _dispatch_command(service: MultiRepoRAGService, args: Any) -> int:
+    handlers: Dict[str, Callable[[MultiRepoRAGService, Any], Any]] = {
+        "add": cmd_add,
+        "update": cmd_update,
+        "sync": cmd_sync,
+        "list": cmd_list,
+        "group": cmd_group,
+        "relation": cmd_relation,
+        "search": cmd_search,
+        "serve": cmd_serve,
+        "cleanup": cmd_cleanup,
+        "unload": cmd_unload,
+        "mcp": cmd_mcp,
+    }
+    handler = handlers.get(args.command)
+    if handler is None:
+        return 0
+    result = handler(service, args)
+    return int(result) if isinstance(result, int) else 0
 
-    # search
-    p_search = subparsers.add_parser("search", help="Search across indexed codebases")
-    p_search.add_argument("query", help="Search query")
-    p_search.add_argument("--repo", help="Filter by repo ID")
-    p_search.add_argument(
-        "--group", action="append", help="Filter by group name (can specify multiple)"
-    )
-    p_search.add_argument(
-        "--expand",
-        choices=["none", "upstream", "downstream", "both"],
-        default="none",
-        help="Expand scope along repository dependency graph (default: none)",
-    )
-    p_search.add_argument(
-        "--expand-depth",
-        type=int,
-        default=1,
-        help="Max hops for dependency expansion (default: 1)",
-    )
-    p_search.add_argument("--top-k", type=int, default=8, help="Number of results")
 
-    # serve
-    p_serve = subparsers.add_parser(
-        "serve", help="Start the Web UI and REST API server"
-    )
-    p_serve.add_argument("--host", default="127.0.0.1")
-    p_serve.add_argument("--port", type=int, default=8000)
-    p_serve.add_argument(
-        "--mcp-token",
-        default=None,
-        help="Bearer token required on the /mcp endpoint "
-        "(falls back to the MCP_AUTH_TOKEN environment variable)",
-    )
-    p_serve.add_argument(
-        "--auto-pull",
-        action="store_true",
-        help="Automatically pull Ollama model if missing",
-    )
+def _create_service_or_proxy(
+    args: Any, startup: dict[str, Any]
+) -> MultiRepoRAGService | None:
+    managed_process = startup["managed_process"]
+    try:
+        return MultiRepoRAGService(
+            data_dir=args.data_dir,
+            embedding_provider=startup["provider"],
+            embedding_model=startup["model"],
+            ollama_host=startup["ollama_host"],
+            omlx_host=startup["omlx_host"],
+            omlx_api_key=getattr(args, "omlx_api_key", None),
+            reranker_provider=getattr(args, "reranker_provider", None),
+            keep_alive=args.keep_alive,
+            allow_multi_instance=args.allow_multi_instance,
+        )
+    except InstanceLockError as e:
+        if managed_process is not None:
+            managed_process.stop()
+        proxied_exit = _try_proxy_command(args)
+        if proxied_exit is not None:
+            if proxied_exit:
+                sys.exit(proxied_exit)
+            return None
+        print(f"❌ {e}")
+        sys.exit(1)
+    except BaseException:
+        if managed_process is not None:
+            managed_process.stop()
+        raise
 
-    # unload
-    subparsers.add_parser(
-        "unload", help="Unload models from Ollama / GPU VRAM immediately"
-    )
 
-    # mcp
-    subparsers.add_parser("mcp", help="Run MCP server over stdio for AI IDEs")
-
+def main() -> None:
+    parser = build_parser()
     args = parser.parse_args()
     if not args.command:
         parser.print_help()
         sys.exit(0)
 
-    # Configure logging
-    log_level = (
-        logging.DEBUG
-        if (
-            args.verbose
-            or args.debug
-            or os.environ.get("VERBOSE")
-            or os.environ.get("LOG_LEVEL") == "DEBUG"
-        )
-        else logging.INFO
-    )
-    logging.basicConfig(
-        level=log_level,
-        format="%(asctime)s [%(levelname)s] [%(name)s] %(message)s",
-        datefmt="%H:%M:%S",
-    )
+    _configure_logging(args)
 
-    try:
-        service = MultiRepoRAGService(
+    if args.command == "cleanup" and MultiRepoRAGService is _REAL_SERVICE_CLASS:
+        cleanup_exit = _run_direct_cleanup(
             data_dir=args.data_dir,
-            embedding_provider=args.embedding_provider,
-            embedding_model=args.embedding_model,
-            ollama_host=args.ollama_host,
-            keep_alive=args.keep_alive,
-            allow_multi_instance=args.allow_multi_instance,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            allow_multi_instance=bool(getattr(args, "allow_multi_instance", False)),
         )
-    except InstanceLockError as e:
-        print(f"❌ {e}")
-        sys.exit(1)
+        if cleanup_exit:
+            sys.exit(cleanup_exit)
+        return
 
-    exit_code = 0
+    startup = _resolve_service_runtime(args)
+    managed_process = startup["managed_process"]
+    service = _create_service_or_proxy(args, startup)
+    if service is None:
+        return
+
     try:
-        if args.command == "add":
-            exit_code = cmd_add(service, args)
-        elif args.command == "update":
-            exit_code = cmd_update(service, args)
-        elif args.command == "sync":
-            exit_code = cmd_sync(service, args)
-        elif args.command == "list":
-            cmd_list(service, args)
-        elif args.command == "group":
-            cmd_group(service, args)
-        elif args.command == "relation":
-            cmd_relation(service, args)
-        elif args.command == "search":
-            cmd_search(service, args)
-        elif args.command == "serve":
-            cmd_serve(service, args)
-        elif args.command == "unload":
-            cmd_unload(service, args)
-        elif args.command == "mcp":
-            cmd_mcp(service, args)
+        exit_code = _dispatch_command(service, args)
     finally:
-        # Release the embedding model and the instance lock on exit.
-        service.shutdown()
+        try:
+            service.shutdown()
+        finally:
+            if managed_process is not None:
+                managed_process.stop()
     if exit_code:
         sys.exit(exit_code)
 

@@ -1,0 +1,14 @@
+{
+  "files": {
+    "src/cli/main.py": 754,
+    "src/indexer/embeddings.py": 1248,
+    "src/indexer/vector_store.py": 828,
+    "src/ingestion/repo_manager.py": 657
+  },
+  "classes": {
+    "src/indexer/vector_store.py::VectorStore": 29,
+    "src/ingestion/repo_manager.py::RepoManager": 47,
+    "src/service.py::MultiRepoRAGService": 33
+  },
+  "functions": {}
+}

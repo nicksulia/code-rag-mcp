@@ -1,7 +1,7 @@
 # Change Proposal: Ollama Qwen3-Embedding-8B & Local LLM Integration
 
 - **Change ID**: `03-ollama-dense-indexing-and-llm`
-- **Author**: Antigravity Engineering
+- **Author**: Project Contributors
 - **Status**: IN_PROGRESS
 - **Created**: 2026-08-17
 

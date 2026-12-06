@@ -40,7 +40,7 @@ sequenceDiagram
 **Request Body**:
 ```json
 {
-  "name": "Update API",
+  "name": "Auth Service",
   "url_or_path": "git@github.com:my-org/my-repo.git",
   "branch": "main",
   "auto_sync": true
@@ -51,8 +51,8 @@ sequenceDiagram
 ```json
 {
   "repo": {
-    "repo_id": "update-api",
-    "name": "Update API",
+    "repo_id": "auth-service",
+    "name": "Auth Service",
     "branch": "main",
     "url_or_path": "git@github.com:my-org/my-repo.git",
     "status": "ready",

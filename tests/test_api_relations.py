@@ -232,6 +232,66 @@ class TestAPIRelations(unittest.TestCase):
         status, body = self._request("GET", "/api/v1/file")
         self.assertEqual(status, 400)
 
+    def test_graph_impact_repo_map_and_search_optional_params(self):
+        repo_root = Path(self.temp_dir) / "svc_repo"
+        repo_root.mkdir()
+        (repo_root / "orders.py").write_text(
+            "def save_order(o):\n    return o\n\n"
+            "def submit_order(o):\n    return save_order(o)\n",
+            encoding="utf-8",
+        )
+        self.service.add_repository("orders-svc", "Orders", "local", str(repo_root), auto_sync=True)
+
+        # Missing symbol_or_endpoint -> 400
+        status, body = self._request("GET", "/api/v1/graph/impact")
+        self.assertEqual(status, 400)
+        self.assertIn("symbol_or_endpoint", body["error"])
+
+        # Valid impact trace with out-of-range depth clamped cleanly
+        qs = urllib.parse.urlencode({"symbol_or_endpoint": "submit_order", "depth": 9})
+        status, body = self._request("GET", f"/api/v1/graph/impact?{qs}")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["depth"], 4)
+        self.assertIn("orders-svc", body["affected_repos"])
+        self.assertTrue(any(n["name"] == "save_order" for n in body["nodes"]))
+
+        # Repo map endpoint
+        qs_map = urllib.parse.urlencode({"query": "submit_order", "repos": "orders-svc", "token_budget": 400})
+        status, body = self._request("GET", f"/api/v1/repo-map?{qs_map}")
+        self.assertEqual(status, 200)
+        self.assertIn("submit_order", body["repo_map"])
+        self.assertLessEqual(body["estimated_tokens"], 400)
+
+        # Invalid token_budget -> 400
+        status, _ = self._request("GET", "/api/v1/repo-map?token_budget=abc")
+        self.assertEqual(status, 400)
+
+        # POST /api/v1/search forwards session_id, diversify, token_budget while preserving response keys
+        status, body = self._request(
+            "POST",
+            "/api/v1/search",
+            {
+                "query": "submit_order",
+                "repo_ids": ["orders-svc"],
+                "session_id": "rest-s1",
+                "diversify": True,
+                "token_budget": 800,
+            },
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(set(body.keys()), {"query", "results"})
+        self.assertGreaterEqual(len(body["results"]), 1)
+        self.assertNotIn("enriched_content", body["results"][0]["chunk"])
+
+        # Second call with same session_id returns compact stub
+        status2, body2 = self._request(
+            "POST",
+            "/api/v1/search",
+            {"query": "submit_order", "repo_ids": ["orders-svc"], "session_id": "rest-s1"},
+        )
+        self.assertEqual(status2, 200)
+        self.assertTrue(any(r.get("already_seen_in_session") for r in body2["results"]))
+
 
 if __name__ == "__main__":
     unittest.main()

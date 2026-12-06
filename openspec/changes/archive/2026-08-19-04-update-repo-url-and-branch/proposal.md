@@ -1,7 +1,7 @@
 # Change Proposal: Update Repository URL and Branch
 
 - **Change ID**: `04-update-repo-url-and-branch`
-- **Author**: Antigravity Engineering
+- **Author**: Project Contributors
 - **Status**: IN_PROGRESS
 - **Created**: 2026-08-17
 

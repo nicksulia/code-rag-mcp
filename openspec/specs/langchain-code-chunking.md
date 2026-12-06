@@ -1,6 +1,6 @@
 # Specification: LangChain-Based Code Parsing & Chunking
 
-## Status: ACTIVE
+## Status: SUPERSEDED (extended and superseded by [code-chunking/spec.md](code-chunking/spec.md))
 ## Domain: Code Intelligence
 ## Supersedes: ast-code-chunking.md
 

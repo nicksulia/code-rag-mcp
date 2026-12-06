@@ -3,6 +3,8 @@
 ## Status: ACTIVE
 ## Domain: Model Runtime & Lifecycle
 
+> For detailed normative requirements and test scenarios (including selective MCP activation, transparent CLI-to-daemon loopback proxying, default port `8001`, and interactive pre-startup runtime selection / managed oMLX launcher), see [embedding-model-lifecycle/spec.md](embedding-model-lifecycle/spec.md).
+
 ---
 
 ## 1. Overview

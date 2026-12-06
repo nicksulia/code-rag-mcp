@@ -1,7 +1,7 @@
 # Change Proposal: Advanced Multi-Vector & BM25F Indexing Architecture
 
 - **Change ID**: `02-advanced-indexing-model`
-- **Author**: Antigravity Engineering
+- **Author**: Project Contributors
 - **Status**: IN_PROGRESS
 - **Created**: 2026-08-17
 

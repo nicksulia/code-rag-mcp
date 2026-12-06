@@ -2,14 +2,14 @@
   "$schema": "https://openspec.dev/schema/v1/config.json",
   "version": "1.0.0",
   "project": {
-    "name": "multi-repo-code-rag",
-    "description": "Production-grade Retrieval-Augmented Generation for multi-repository codebases with LangChain code chunking, hybrid vector/BM25 retrieval, symbol graph traversal, MCP server, and interactive UI.",
-    "authors": ["Antigravity Engineering"],
+    "name": "code-rag-mcp",
+    "description": "Local-first multi-repository code search engine with structural AST/declarative chunking, hybrid float16 vector and SQLite FTS5 BM25F retrieval, polyglot symbol and contract graph traversal, MCP server (stdio & HTTP), and interactive Web UI.",
+    "authors": ["Project Contributors"],
     "specDrivenDevelopment": {
       "version": "1.0",
       "specsDir": "openspec/specs",
       "changesDir": "openspec/changes",
-      "archiveDir": "openspec/archive"
+      "archiveDir": "openspec/changes/archive"
     }
   },
   "standards": {

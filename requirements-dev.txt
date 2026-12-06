@@ -1,0 +1,12 @@
+bandit[toml]>=1.8.0
+complexipy>=5.0.0
+deptry>=0.23.0
+diff-cover>=9.0.0
+import-linter>=2.3
+lizard>=1.17.13
+pre-commit>=4.0.0
+pyright>=1.1.400
+pytest>=8.0.0
+pytest-cov>=6.0.0
+ruff>=0.15.0
+vulture>=2.14

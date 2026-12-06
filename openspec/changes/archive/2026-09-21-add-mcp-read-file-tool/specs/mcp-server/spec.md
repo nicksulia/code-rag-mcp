@@ -6,14 +6,14 @@ The MCP server SHALL expose a `read_file` tool that returns the full text conten
 
 Arguments:
 
-- `repo_id` (`string`, **required**): the unique repository ID containing the file (e.g. `'update-api'`).
-- `path` (`string`, **required**): the file path relative to the repository root (e.g. `'src/polling/usecase.py'`).
+- `repo_id` (`string`, **required**): the unique repository ID containing the file (e.g. `'auth-service'`).
+- `path` (`string`, **required**): the file path relative to the repository root (e.g. `'src/auth/service.py'`).
 
 On success, the tool SHALL return the repository ID, the requested file path, and the file's full text content. Missing or empty arguments SHALL be rejected with a structured tool error naming the missing argument. When the repository is not registered, or the path does not resolve to an existing file inside the repository root, the tool SHALL return a structured "not found" tool error and SHALL NOT leak filesystem paths outside the repository root.
 
 #### Scenario: Reading an existing file through MCP
 
-- **WHEN** the tool is called with `repo_id: "update-api"` and `path: "src/polling/usecase.py"`, and that file exists in the repository
+- **WHEN** the tool is called with `repo_id: "auth-service"` and `path: "src/auth/service.py"`, and that file exists in the repository
 - **THEN** the tool returns the repository ID, the file path, and the file's full text content
 
 #### Scenario: Missing required argument rejected

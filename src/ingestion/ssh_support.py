@@ -45,14 +45,32 @@ class GitContext:
     captured: bool = False
 
 
-def run_checked(arguments, *, check=True, capture_output=True, text=True,
-                stdin=subprocess.DEVNULL, timeout=15, env=None,
-                start_new_session=True, encoding="utf-8", errors="replace", cwd=None):
+def run_checked(
+    arguments,
+    *,
+    check=True,
+    capture_output=True,
+    text=True,
+    stdin=subprocess.DEVNULL,
+    timeout=15,
+    env=None,
+    start_new_session=True,
+    encoding="utf-8",
+    errors="replace",
+    cwd=None,
+):
     """Own the process group, including descendants, on timeout/cancellation."""
     with subprocess.Popen(
-        arguments, cwd=cwd, stdin=stdin, stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE, env=env, start_new_session=start_new_session,
-        text=text, encoding=encoding, errors=errors,
+        arguments,
+        cwd=cwd,
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        start_new_session=start_new_session,
+        text=text,
+        encoding=encoding,
+        errors=errors,
     ) as process:
         try:
             stdout, stderr = process.communicate(timeout=timeout)
@@ -71,16 +89,25 @@ def run_checked(arguments, *, check=True, capture_output=True, text=True,
                 process.stderr.close()
                 process.wait(timeout=1)
             raise
-        result = subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+        result = subprocess.CompletedProcess(
+            arguments, process.returncode, stdout, stderr
+        )
         if check and result.returncode:
-            raise subprocess.CalledProcessError(result.returncode, arguments, stdout, stderr)
+            raise subprocess.CalledProcessError(
+                result.returncode, arguments, stdout, stderr
+            )
         return result
 
 
-def _effective(arguments: list[str], *, trace: bool = False) -> tuple[dict[str, list[str]], list[Path]]:
+def _effective(
+    arguments: list[str], *, trace: bool = False
+) -> tuple[dict[str, list[str]], list[Path]]:
     try:
-        result = run_checked(["ssh", *(["-vv"] if trace else []), "-G", *arguments],
-                             timeout=15, start_new_session=False)
+        result = run_checked(
+            ["ssh", *(["-vv"] if trace else []), "-G", *arguments],
+            timeout=15,
+            start_new_session=False,
+        )
     except (FileNotFoundError, PermissionError):
         raise SSHError("ssh_tool_unavailable") from None
     except subprocess.TimeoutExpired:
@@ -90,11 +117,18 @@ def _effective(arguments: list[str], *, trace: bool = False) -> tuple[dict[str, 
     settings: dict[str, list[str]] = {}
     for line in result.stdout.splitlines():
         key, separator, value = line.partition(" ")
-        if not separator or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]*", key) or has_controls(value):
+        if (
+            not separator
+            or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]*", key)
+            or has_controls(value)
+        ):
             raise SSHError("ssh_config_unsupported")
         settings.setdefault(key.lower(), []).append(value)
-    files = [Path(line.split("Reading configuration data ", 1)[1])
-             for line in result.stderr.splitlines() if "Reading configuration data " in line]
+    files = [
+        Path(line.split("Reading configuration data ", 1)[1])
+        for line in result.stderr.splitlines()
+        if "Reading configuration data " in line
+    ]
     return settings, files
 
 
@@ -102,6 +136,46 @@ def _quote(value: str) -> str:
     if has_controls(value) or '"' in value or "\\" in value:
         raise SSHError("ssh_config_unsupported")
     return '"' + value + '"'
+
+
+_PATH_LIST_DIRECTIVES = frozenset({"userknownhostsfile", "globalknownhostsfile"})
+_QUOTED_DIRECTIVES = frozenset(
+    {
+        "identityfile",
+        "identityagent",
+        "certificatefile",
+        "xauthlocation",
+        "revokedhostkeys",
+        "securitykeyprovider",
+        "hostkeyalias",
+        "hostname",
+        "user",
+    }
+)
+_NORMALIZED_BOOL_DIRECTIVES = frozenset(
+    {"pubkeyauthentication", "controlmaster", "addkeystoagent"}
+)
+
+
+def _collect_file_path_candidates(
+    path: Path, key: str, value: str
+) -> set[tuple[str, ...]]:
+    """Parse matching directive token sequences from one OpenSSH config file."""
+    found: set[tuple[str, ...]] = set()
+    try:
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                directive = re.match(
+                    r"^\s*([a-zA-Z][a-zA-Z0-9]*)\s*(?:=\s*)?(.*)$", line
+                )
+                if not directive or directive[1].lower() != key:
+                    continue
+                values = tuple(shlex.split(directive[2], comments=True))
+                if " ".join(values) == value:
+                    found.add(values)
+    except (OSError, ValueError, UnicodeError):
+        raise SSHError("ssh_config_unsupported") from None
+    return found
 
 
 def _path_tokens(key: str, value: str, files: list[Path]) -> list[str]:
@@ -112,30 +186,129 @@ def _path_tokens(key: str, value: str, files: list[Path]) -> list[str]:
     """
     candidates: set[tuple[str, ...]] = set()
     defaults = {
-        "userknownhostsfile": (os.path.expanduser("~/.ssh/known_hosts"), os.path.expanduser("~/.ssh/known_hosts2")),
-        "globalknownhostsfile": ("/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"),
+        "userknownhostsfile": (
+            os.path.expanduser("~/.ssh/known_hosts"),
+            os.path.expanduser("~/.ssh/known_hosts2"),
+        ),
+        "globalknownhostsfile": (
+            "/etc/ssh/ssh_known_hosts",
+            "/etc/ssh/ssh_known_hosts2",
+        ),
     }
     if " ".join(defaults[key]) == value:
         candidates.add(defaults[key])
     if value and not any(character.isspace() for character in value):
         candidates.add((value,))
     for path in files:
-        try:
-            with path.open(encoding="utf-8") as stream:
-                for line in stream:
-                    directive = re.match(r"^\s*([a-zA-Z][a-zA-Z0-9]*)\s*(?:=\s*)?(.*)$", line)
-                    if directive and directive[1].lower() == key:
-                        values = tuple(shlex.split(directive[2], comments=True))
-                        if " ".join(values) == value:
-                            candidates.add(values)
-        except (OSError, ValueError, UnicodeError):
-            raise SSHError("ssh_config_unsupported") from None
+        candidates.update(_collect_file_path_candidates(path, key, value))
     if len(candidates) != 1:
         raise SSHError("ssh_config_unsupported")
     return list(next(iter(candidates)))
 
 
-def materialize_configuration(arguments: list[str], identity: Identity, directory: Path) -> Path:
+def _build_hardened_settings(
+    original: dict[str, list[str]], reference: Path
+) -> dict[str, list[str]]:
+    """Merge resolved OpenSSH settings with hardened non-interactive overrides."""
+    overrides = {
+        "identityfile": [str(reference)],
+        "certificatefile": ["none"],
+        "identitiesonly": ["yes"],
+        "batchmode": ["yes"],
+        "preferredauthentications": ["publickey"],
+        "pubkeyauthentication": ["yes"],
+        "passwordauthentication": ["no"],
+        "kbdinteractiveauthentication": ["no"],
+        "hostbasedauthentication": ["no"],
+        "gssapiauthentication": ["no"],
+        "forwardagent": ["no"],
+        "addkeystoagent": ["no"],
+        "identityagent": [os.environ.get("SSH_AUTH_SOCK") or "none"],
+        "stricthostkeychecking": ["yes"],
+        "nohostauthenticationforlocalhost": ["no"],
+        "canonicalizehostname": ["false"],
+        "controlmaster": ["no"],
+        "controlpath": ["none"],
+        "controlpersist": ["no"],
+        # Inspection trace verbosity must not become network diagnostics.
+        "loglevel": ["ERROR"],
+    }
+    settings = {**original, **overrides}
+    if "nohostauthenticationforproxycommand" in settings:
+        settings["nohostauthenticationforproxycommand"] = ["no"]
+    return settings
+
+
+def _format_directive_value(key: str, value: str, files: list[Path]) -> str:
+    """Quote or reconstruct a single ssh_config directive value."""
+    if key in _PATH_LIST_DIRECTIVES:
+        return " ".join(_quote(token) for token in _path_tokens(key, value, files))
+    if key in _QUOTED_DIRECTIVES:
+        return _quote(value)
+    return value
+
+
+def _format_host_lines(
+    host: str,
+    settings: dict[str, list[str]],
+    arguments: list[str],
+    files: list[Path],
+) -> list[str]:
+    """Serialize the target Host block, skipping one CLI-supplied SendEnv duplicate."""
+    lines = ["Host " + host]
+    cli_sendenv = "SendEnv=GIT_PROTOCOL" in arguments
+    skipped_sendenv = False
+    for key, values in settings.items():
+        if key == "host":
+            continue
+        for value in values:
+            if (
+                key == "sendenv"
+                and value == "GIT_PROTOCOL"
+                and cli_sendenv
+                and not skipped_sendenv
+            ):
+                skipped_sendenv = True
+                continue
+            formatted = _format_directive_value(key, value, files)
+            lines.append("  " + key + " " + formatted)
+    return lines
+
+
+def _extract_proxy_includes(arguments: list[str]) -> tuple[list[str], list[str]]:
+    """Return (target_arguments, proxy_includes), stripping any explicit -F flag."""
+    target_arguments = list(arguments)
+    includes = [os.path.expanduser("~/.ssh/config"), "/etc/ssh/ssh_config"]
+    if "-F" in target_arguments:
+        index = target_arguments.index("-F")
+        includes = [target_arguments[index + 1]]
+        del target_arguments[index : index + 2]
+    return target_arguments, includes
+
+
+def _verify_effective_settings(
+    effective: dict[str, list[str]], settings: dict[str, list[str]]
+) -> None:
+    """Ensure ssh -G on the materialized config matches every hardened setting."""
+    for key, values in settings.items():
+        if key == "host":
+            continue
+        if key in _NORMALIZED_BOOL_DIRECTIVES:
+            # OpenSSH normalizes these booleans to true/false.
+            values = [
+                {"yes": "true", "no": "false"}.get(value, value) for value in values
+            ]
+        if key == "stricthostkeychecking":
+            values = ["true"]
+        if key == "controlpath" and values == ["none"] and key not in effective:
+            continue
+        if effective.get(key) != values:
+            raise SSHError("ssh_config_unsupported")
+
+
+def materialize_configuration(
+    arguments: list[str], identity: Identity, directory: Path
+) -> Path:
     """Resolve the destination once; only non-target hops load ordinary config."""
     original, files = _effective(arguments, trace=True)
     host = original.get("host", [""])[0]
@@ -144,65 +317,19 @@ def materialize_configuration(arguments: list[str], identity: Identity, director
     key, _, _ = inspect_private_key(identity.private_key_path, identity.fingerprint)
     reference = directory / "identity"
     reference.symlink_to(key)
-    overrides = {
-        "identityfile": [str(reference)], "certificatefile": ["none"],
-        "identitiesonly": ["yes"], "batchmode": ["yes"],
-        "preferredauthentications": ["publickey"], "pubkeyauthentication": ["yes"],
-        "passwordauthentication": ["no"], "kbdinteractiveauthentication": ["no"],
-        "hostbasedauthentication": ["no"], "gssapiauthentication": ["no"],
-        "forwardagent": ["no"], "addkeystoagent": ["no"],
-        "identityagent": [os.environ.get("SSH_AUTH_SOCK") or "none"],
-        "stricthostkeychecking": ["yes"],
-        "nohostauthenticationforlocalhost": ["no"],
-        "canonicalizehostname": ["false"],
-        "controlmaster": ["no"], "controlpath": ["none"], "controlpersist": ["no"],
-        # Inspection trace verbosity must not become network diagnostics.
-        "loglevel": ["ERROR"],
-    }
-    settings = {**original, **overrides}
-    if "nohostauthenticationforproxycommand" in settings:
-        settings["nohostauthenticationforproxycommand"] = ["no"]
-    lines = ["Host " + host]
-    cli_sendenv = "SendEnv=GIT_PROTOCOL" in arguments
-    skipped_sendenv = False
-    for key, values in settings.items():
-        if key == "host":
-            continue
-        for value in values:
-            if key == "sendenv" and value == "GIT_PROTOCOL" and cli_sendenv and not skipped_sendenv:
-                skipped_sendenv = True
-                continue
-            if key in {"userknownhostsfile", "globalknownhostsfile"}:
-                value = " ".join(_quote(token) for token in _path_tokens(key, value, files))
-            elif key in {"identityfile", "identityagent", "certificatefile", "xauthlocation",
-                         "revokedhostkeys", "securitykeyprovider", "hostkeyalias", "hostname", "user"}:
-                value = _quote(value)
-            lines.append("  " + key + " " + value)
+    settings = _build_hardened_settings(original, reference)
+    lines = _format_host_lines(host, settings, arguments, files)
     # -F replaces both ordinary files. Include them only for proxy-hop hosts.
-    target_arguments = list(arguments)
-    includes = [os.path.expanduser("~/.ssh/config"), "/etc/ssh/ssh_config"]
-    if "-F" in target_arguments:
-        index = target_arguments.index("-F")
-        includes = [target_arguments[index + 1]]
-        del target_arguments[index:index + 2]
-    lines.extend(["Host * !" + host, *["  Include " + _quote(path) for path in includes]])
+    target_arguments, includes = _extract_proxy_includes(arguments)
+    lines.extend(
+        ["Host * !" + host, *["  Include " + _quote(path) for path in includes]]
+    )
     config = directory / "config"
     with config.open("x", encoding="utf-8") as stream:
         os.chmod(config, 0o600)
         stream.write("\n".join(lines) + "\n")
     effective, _ = _effective(["-F", str(config), *target_arguments])
-    for key, values in settings.items():
-        if key in {"pubkeyauthentication", "controlmaster", "addkeystoagent"}:
-            # OpenSSH normalizes these booleans to true/false.
-            values = [{"yes": "true", "no": "false"}.get(value, value) for value in values]
-        if key == "stricthostkeychecking":
-            values = ["true"]
-        if key == "host":
-            continue
-        if key == "controlpath" and values == ["none"] and key not in effective:
-            continue
-        if effective.get(key) != values:
-            raise SSHError("ssh_config_unsupported")
+    _verify_effective_settings(effective, settings)
     return config
 
 
@@ -224,7 +351,7 @@ def _split_git_ssh(arguments: list[str]) -> tuple[list[str], list[str]]:
             raise SSHError("ssh_config_unsupported")
     if index >= len(arguments):
         raise SSHError("ssh_config_unsupported")
-    return [*options, arguments[index]], arguments[index + 1:]
+    return [*options, arguments[index]], arguments[index + 1 :]
 
 
 def launcher_main() -> int:
@@ -262,16 +389,24 @@ def validate_private_path(value: str) -> Path:
     if os.name != "posix" or not isinstance(value, str) or has_controls(value):
         raise SSHError("ssh_key_invalid")
     try:
-        if len(value.encode("utf-8")) > 4096 or not (value.startswith("/") or value.startswith("~/")):
+        if len(value.encode("utf-8")) > 4096 or not (
+            value.startswith("/") or value.startswith("~/")
+        ):
             raise SSHError("ssh_key_invalid")
         path = Path(os.path.expanduser(value)).resolve(strict=True)
         info = path.stat()
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-                or info.st_mode & 0o077 or not info.st_mode & stat.S_IRUSR
-                or not os.access(path, os.R_OK)):
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+            or not info.st_mode & stat.S_IRUSR
+            or not os.access(path, os.R_OK)
+        ):
             raise SSHError("ssh_key_invalid")
         with path.open("rb") as stream:
-            if stream.read(64).splitlines()[0:1] != [b"-----BEGIN OPENSSH PRIVATE KEY-----"]:
+            if stream.read(64).splitlines()[0:1] != [
+                b"-----BEGIN OPENSSH PRIVATE KEY-----"
+            ]:
                 raise SSHError("ssh_key_invalid")
         return path
     except (OSError, RuntimeError, UnicodeError):
@@ -287,9 +422,18 @@ def public_metadata(path: Path) -> tuple[str, str]:
             reference.symlink_to(path)
             result = subprocess.run(
                 ["ssh-keygen", "-l", "-E", "sha256", "-f", str(reference)],
-                check=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                timeout=15, encoding="utf-8", errors="replace",
-                env={**os.environ, "SSH_ASKPASS": "/usr/bin/false", "SSH_ASKPASS_REQUIRE": "never"},
+                check=True,
+                capture_output=True,
+                text=True,
+                stdin=subprocess.DEVNULL,
+                timeout=15,
+                encoding="utf-8",
+                errors="replace",
+                env={
+                    **os.environ,
+                    "SSH_ASKPASS": "/usr/bin/false",
+                    "SSH_ASKPASS_REQUIRE": "never",
+                },
             )
     except subprocess.TimeoutExpired:
         raise SSHError("ssh_key_timeout") from None
@@ -306,7 +450,9 @@ def public_metadata(path: Path) -> tuple[str, str]:
     return match.group(1), match.group(2)
 
 
-def inspect_private_key(value: str, fingerprint: Optional[str] = None) -> tuple[Path, str, str]:
+def inspect_private_key(
+    value: str, fingerprint: Optional[str] = None
+) -> tuple[Path, str, str]:
     try:
         path = validate_private_path(value)
         actual, algorithm = public_metadata(path)
@@ -326,7 +472,9 @@ def file_identity(path: Path) -> Optional[tuple[int, int]]:
     except FileNotFoundError:
         return None
     except OSError as error:
-        logger.warning("Protected file identity unavailable (%s).", type(error).__name__)
+        logger.warning(
+            "Protected file identity unavailable (%s).", type(error).__name__
+        )
         return None
 
 
@@ -340,10 +488,15 @@ class ProtectedFiles:
             try:
                 self.paths.add(path.resolve())
             except (OSError, RuntimeError) as error:
-                logger.warning("Protected path resolution unavailable (%s).", type(error).__name__)
+                logger.warning(
+                    "Protected path resolution unavailable (%s).", type(error).__name__
+                )
                 self.paths.add(path.absolute())
-        self.identities = {identity for path in self.paths
-                           if (identity := file_identity(path)) is not None}
+        self.identities = {
+            identity
+            for path in self.paths
+            if (identity := file_identity(path)) is not None
+        }
 
     def contains(self, path: Path) -> bool:
         try:
@@ -353,12 +506,17 @@ class ProtectedFiles:
                 return False
             with path.open("rb") as stream:
                 header = stream.read(128)
-            return any(marker in header for marker in (
-                b"-----BEGIN OPENSSH PRIVATE KEY-----",
-                b"-----BEGIN RSA PRIVATE KEY-----", b"-----BEGIN EC PRIVATE KEY-----",
-                b"-----BEGIN DSA PRIVATE KEY-----", b"-----BEGIN PRIVATE KEY-----",
-                b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
-            ))
+            return any(
+                marker in header
+                for marker in (
+                    b"-----BEGIN OPENSSH PRIVATE KEY-----",
+                    b"-----BEGIN RSA PRIVATE KEY-----",
+                    b"-----BEGIN EC PRIVATE KEY-----",
+                    b"-----BEGIN DSA PRIVATE KEY-----",
+                    b"-----BEGIN PRIVATE KEY-----",
+                    b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+                )
+            )
         except (OSError, RuntimeError):
             # Unreadable candidates cannot be safely returned or indexed.
             return True

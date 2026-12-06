@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark light">
   <title>Multi-Repository Code Search & Architecture Studio</title>
   <meta name="description" content="Cross-repository code intelligence, AST semantic search, and symbol graph navigation.">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -42,10 +43,10 @@
       </div>
 
       <div class="header-actions">
-        <button id="btn-open-add-repo" class="btn btn-primary btn-sm">
+        <button type="button" id="btn-open-add-repo" class="btn btn-primary btn-sm">
           <span>+ Add Repository</span>
         </button>
-        <button id="btn-theme-toggle" class="btn btn-ghost btn-icon" title="Toggle Theme">
+        <button type="button" id="btn-theme-toggle" class="btn btn-ghost btn-icon" title="Toggle Theme" aria-label="Toggle color theme">
           🌓
         </button>
       </div>
@@ -55,21 +56,25 @@
     <div class="workspace-layout">
       <!-- Sidebar Navigation -->
       <aside class="sidebar">
-        <nav class="nav-menu">
-          <button class="nav-tab active" data-tab="tab-search">
-            <span class="nav-icon">🔍</span>
+        <nav class="nav-menu" role="tablist" aria-label="Workspace views">
+          <button type="button" id="tab-btn-search" class="nav-tab active" data-tab="tab-search" role="tab" aria-selected="true" aria-controls="tab-search">
+            <span class="nav-icon" aria-hidden="true">🔍</span>
             <span class="nav-label">Hybrid Search</span>
           </button>
-          <button class="nav-tab" data-tab="tab-repos">
-            <span class="nav-icon">📦</span>
+          <button type="button" id="tab-btn-repos" class="nav-tab" data-tab="tab-repos" role="tab" aria-selected="false" aria-controls="tab-repos">
+            <span class="nav-icon" aria-hidden="true">📦</span>
             <span class="nav-label">Repositories</span>
           </button>
-          <button class="nav-tab" data-tab="tab-graph">
-            <span class="nav-icon">🕸️</span>
+          <button type="button" id="tab-btn-graph" class="nav-tab" data-tab="tab-graph" role="tab" aria-selected="false" aria-controls="tab-graph">
+            <span class="nav-icon" aria-hidden="true">🕸️</span>
             <span class="nav-label">Cross-Repo Graph</span>
           </button>
-          <button class="nav-tab" data-tab="tab-ssh-keys">
-            <span class="nav-icon">🔑</span>
+          <button type="button" id="tab-btn-repomap" class="nav-tab" data-tab="tab-repomap" role="tab" aria-selected="false" aria-controls="tab-repomap">
+            <span class="nav-icon" aria-hidden="true">🗺️</span>
+            <span class="nav-label">Repo Map (PPR)</span>
+          </button>
+          <button type="button" id="tab-btn-ssh-keys" class="nav-tab" data-tab="tab-ssh-keys" role="tab" aria-selected="false" aria-controls="tab-ssh-keys">
+            <span class="nav-icon" aria-hidden="true">🔑</span>
             <span class="nav-label">SSH Keys</span>
           </button>
         </nav>
@@ -77,13 +82,13 @@
         <div class="sidebar-filter-box">
           <div class="filter-header">
             <span>Filter Codebases</span>
-            <button id="btn-select-all-repos" class="btn-link">All</button>
+            <button type="button" id="btn-select-all-repos" class="btn-link">All</button>
           </div>
           <div id="repo-filter-list" class="repo-checkbox-list">
             <div class="text-muted small">No repositories indexed yet.</div>
           </div>
 
-          <div class="filter-header">
+          <div class="filter-header filter-header-spaced">
             <span>Groups</span>
           </div>
           <div id="group-filter-list" class="repo-checkbox-list">
@@ -91,7 +96,7 @@
           </div>
 
           <div class="scope-expand-controls">
-            <label>
+            <label for="scope-expand-select">
               <span>Expansion:</span>
               <select id="scope-expand-select" class="select-sm">
                 <option value="none">None (Direct only)</option>
@@ -100,7 +105,7 @@
                 <option value="both">Both (Bi-directional)</option>
               </select>
             </label>
-            <label>
+            <label for="scope-expand-depth">
               <span>Depth:</span>
               <select id="scope-expand-depth" class="select-sm">
                 <option value="1" selected>1 Hop</option>
@@ -114,9 +119,20 @@
         </div>
 
         <div class="sidebar-footer">
-          <div class="mcp-status-pill">
-            <span class="status-dot online"></span>
-            <span>MCP Server Ready</span>
+          <div id="runtime-status-widget" class="runtime-status-widget" aria-live="polite">
+            <div class="runtime-status-row">
+              <span class="runtime-status-indicator">
+                <span id="runtime-status-dot" class="status-dot idle" aria-hidden="true"></span>
+                <strong id="runtime-provider-label">Runtime</strong>
+              </span>
+              <span id="runtime-residency-badge" class="runtime-state-badge">idle</span>
+            </div>
+            <div id="runtime-model-name" class="runtime-model-name text-muted small" title="Active embedding model">Checking runtime...</div>
+            <div class="runtime-actions-row">
+              <button type="button" id="btn-refresh-runtime" class="btn btn-ghost btn-xs" title="Refresh model status">Refresh</button>
+              <button type="button" id="btn-unload-model" class="btn btn-secondary btn-xs">Unload</button>
+            </div>
+            <div id="runtime-status-note" class="runtime-status-note small"></div>
           </div>
         </div>
       </aside>
@@ -124,18 +140,18 @@
       <!-- Main Content Area -->
       <main class="main-content">
         <!-- Tab 1: Repositories Management Hub -->
-        <section id="tab-repos" class="tab-pane">
+        <section id="tab-repos" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-repos">
           <div class="pane-header">
             <div>
               <h2>Indexed Repositories & Relation Hub</h2>
               <p class="text-muted">Manage connected codebases, repository groups, and dependency relations.</p>
             </div>
             <div class="pane-actions">
-              <button id="btn-export-projects" class="btn btn-secondary">Export JSON</button>
-              <button id="btn-import-projects" class="btn btn-secondary">Import JSON</button>
-              <button id="btn-open-groups-modal" class="btn btn-secondary">🏷️ Groups</button>
-              <button id="btn-sync-all" class="btn btn-secondary">🔄 Sync All</button>
-              <button id="btn-add-repo-hub" class="btn btn-primary">+ Add Repo</button>
+              <button type="button" id="btn-export-projects" class="btn btn-secondary">Export JSON</button>
+              <button type="button" id="btn-import-projects" class="btn btn-secondary">Import JSON</button>
+              <button type="button" id="btn-open-groups-modal" class="btn btn-secondary">🏷️ Groups</button>
+              <button type="button" id="btn-sync-all" class="btn btn-secondary">🔄 Sync All</button>
+              <button type="button" id="btn-add-repo-hub" class="btn btn-primary">+ Add Repo</button>
             </div>
           </div>
 
@@ -151,13 +167,14 @@
           </div>
         </section>
 
-        <section id="tab-ssh-keys" class="tab-pane">
+        <!-- Tab: SSH Keys -->
+        <section id="tab-ssh-keys" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-ssh-keys">
           <div class="pane-header">
             <div>
               <h2>SSH Key References</h2>
               <p class="text-muted">References only. Key files are never copied or deleted.</p>
             </div>
-            <button id="btn-refresh-ssh-keys" class="btn btn-secondary">Refresh keys</button>
+            <button type="button" id="btn-refresh-ssh-keys" class="btn btn-secondary">Refresh keys</button>
           </div>
           <p class="text-muted ssh-key-guidance">Use an absolute server-side path or <code>~/</code> to an OpenSSH private key with owner-only permissions.</p>
           <details class="text-muted small ssh-key-help">
@@ -180,29 +197,43 @@
         </section>
 
         <!-- Tab 2: Cross-Repo Graph & Symbols -->
-        <section id="tab-graph" class="tab-pane">
+        <section id="tab-graph" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-graph">
           <div class="pane-header">
             <div>
               <h2>Cross-Repository Graph & Symbol Map</h2>
-              <p class="text-muted">Explore caller-callee hierarchies and frontend-to-backend API linkages.</p>
+              <p class="text-muted">Explore caller-callee hierarchies, cross-repo contracts, and impact blast radius.</p>
             </div>
             <div class="search-box-inline">
-              <input type="text" id="symbol-search-input" placeholder="Search symbol or API path (e.g. login, /api/auth)..." class="input-text">
-              <button id="btn-search-symbol" class="btn btn-secondary">Inspect</button>
+              <input type="text" id="symbol-search-input" placeholder="Search symbol or API path (e.g. login, /api/auth)..." class="input-text" aria-label="Symbol name">
+              <button type="button" id="btn-search-symbol" class="btn btn-secondary">Inspect</button>
             </div>
           </div>
 
           <div class="graph-views-split">
             <div class="graph-card">
-              <h3>📡 Cross-Repository API Contracts</h3>
-              <p class="text-muted small">Client HTTP calls matched with Backend API route handlers</p>
+              <div class="graph-card-header-row">
+                <div>
+                  <h3>📡 Cross-Repository Contracts</h3>
+                  <p class="text-muted small">HTTP endpoints, async events, env configs, and DB table lineage</p>
+                </div>
+                <label class="contract-filter-label" for="cross-repo-filter-type">
+                  <span class="sr-only">Filter contracts</span>
+                  <select id="cross-repo-filter-type" class="select-sm" aria-label="Filter cross-repo contracts by type">
+                    <option value="all" selected>All types</option>
+                    <option value="http_api">HTTP</option>
+                    <option value="async_event">Event</option>
+                    <option value="env_config">Env</option>
+                    <option value="db_table">DB</option>
+                  </select>
+                </label>
+              </div>
               <div id="cross-repo-api-table-wrapper" class="table-wrapper">
                 <table class="data-table">
                   <thead>
                     <tr>
                       <th>Client Repo</th>
                       <th>Call Site</th>
-                      <th>Target Endpoint</th>
+                      <th>Contract & Target</th>
                       <th>Server Repo</th>
                       <th>Handler Location</th>
                     </tr>
@@ -215,25 +246,102 @@
             </div>
 
             <div class="graph-card">
-              <h3>🔍 Symbol Hierarchy & Callers</h3>
+              <h3>🔍 Symbol Hierarchy, Callers & Co-Changes</h3>
               <div id="symbol-detail-view" class="symbol-detail-view">
-                <div class="text-muted text-center py-4">Search or click a symbol above to inspect callers and callees.</div>
+                <div class="text-muted text-center py-4">Search or click a symbol above to inspect definitions, callers, callees, and co-changed files.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="graph-impact-section">
+            <div class="graph-card graph-impact-card">
+              <div class="graph-card-header-row">
+                <div>
+                  <h3>💥 Cross-Repo Impact Tracer</h3>
+                  <p class="text-muted small">BFS blast-radius traversal across function calls, HTTP routes, async events, env vars, and DB tables.</p>
+                </div>
+                <div class="impact-controls">
+                  <input type="text" id="impact-target-input" class="input-text" placeholder="Symbol, endpoint, event, or table (e.g. /api/orders)..." aria-label="Impact target symbol or endpoint">
+                  <select id="impact-depth-select" class="select-sm" aria-label="Impact traversal depth">
+                    <option value="1">1 Hop</option>
+                    <option value="2" selected>2 Hops</option>
+                    <option value="3">3 Hops</option>
+                    <option value="4">4 Hops</option>
+                  </select>
+                  <button type="button" id="btn-trace-impact" class="btn btn-primary btn-sm">Trace Impact</button>
+                </div>
+              </div>
+              <div id="impact-detail-view" class="impact-detail-view">
+                <div class="text-muted text-center py-4">Enter a symbol, endpoint, event topic, or table name to trace cross-repository impact.</div>
               </div>
             </div>
           </div>
         </section>
 
+        <!-- Tab: Repo Map (Personalized PageRank) -->
+        <section id="tab-repomap" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-repomap">
+          <div class="pane-header">
+            <div>
+              <h2>Architectural Repo Map (PPR)</h2>
+              <p class="text-muted">Personalized PageRank summary respecting your active sidebar repository and group scope.</p>
+            </div>
+          </div>
+
+          <div class="repomap-controls-bar">
+            <input type="text" id="repomap-query-input" class="input-text repomap-query-input" placeholder="Optional query seed (e.g. authentication, checkout, /api/users)..." aria-label="Repo map query seed">
+            <label class="search-option-field" for="repomap-budget-select">
+              <span>Token Budget</span>
+              <select id="repomap-budget-select" class="select-sm">
+                <option value="1000">1,000</option>
+                <option value="2000" selected>2,000</option>
+                <option value="4000">4,000</option>
+              </select>
+            </label>
+            <button type="button" id="btn-load-repomap" class="btn btn-primary btn-sm">Generate Map</button>
+          </div>
+
+          <div id="repomap-results" class="repomap-results">
+            <div class="text-muted text-center py-8">Click Generate Map (or switch to this tab) to compute the PageRank architectural map.</div>
+          </div>
+        </section>
+
         <!-- Tab 3: Hybrid Search (Primary Query Experience) -->
-        <section id="tab-search" class="tab-pane active">
+        <section id="tab-search" class="tab-pane active" role="tabpanel" aria-labelledby="tab-btn-search">
           <div class="pane-header">
             <div>
               <h2>Hybrid Vector + Lexical Search</h2>
-              <p class="text-muted">Ranked code chunks with Reciprocal Rank Fusion (RRF).</p>
+              <p class="text-muted">Ranked code chunks with Reciprocal Rank Fusion (RRF), MMR diversification, and optional reranking.</p>
             </div>
           </div>
           <div class="search-bar-hero">
-            <input type="text" id="hybrid-search-input" placeholder="Search exact keywords, function names, or conceptual topics..." class="input-text-lg">
-            <button id="btn-hybrid-search" class="btn btn-primary btn-lg">Search</button>
+            <input type="text" id="hybrid-search-input" placeholder="Search exact keywords, function names, or conceptual topics..." class="input-text-lg" aria-label="Search query">
+            <button type="button" id="btn-hybrid-search" class="btn btn-primary btn-lg">Search</button>
+          </div>
+          <div class="search-options-bar" aria-label="Search parameters">
+            <label class="search-option-field" for="search-rerank">
+              <span>Rerank</span>
+              <select id="search-rerank" class="select-sm">
+                <option value="" selected>Default</option>
+                <option value="true">On</option>
+                <option value="false">Off</option>
+              </select>
+            </label>
+            <label class="search-option-field search-option-checkbox" for="search-diversify">
+              <input type="checkbox" id="search-diversify">
+              <span>Diversify (MMR)</span>
+            </label>
+            <label class="search-option-field" for="search-token-budget">
+              <span>Token Budget</span>
+              <input type="number" id="search-token-budget" class="input-text input-num-sm" min="100" step="100" placeholder="Auto">
+            </label>
+            <label class="search-option-field" for="search-top-k">
+              <span>Results</span>
+              <select id="search-top-k" class="select-sm">
+                <option value="8">8</option>
+                <option value="12" selected>12</option>
+                <option value="20">20</option>
+              </select>
+            </label>
           </div>
           <div id="hybrid-results-list" class="search-results-list">
             <div class="text-muted text-center py-8">Enter a search query to inspect hybrid vector + BM25 scores.</div>
@@ -242,16 +350,20 @@
       </main>
 
       <!-- Code Inspector Drawer (Right Side) -->
-      <aside id="code-drawer" class="code-drawer hidden">
+      <aside id="code-drawer" class="code-drawer hidden" aria-label="Code inspector drawer">
         <div class="drawer-header">
           <div class="drawer-title-group">
             <span class="drawer-repo-badge" id="drawer-repo-badge">repo</span>
             <span class="drawer-file-path" id="drawer-file-path">path/to/file.ext</span>
           </div>
-          <button id="btn-close-drawer" class="btn btn-ghost btn-icon">✕</button>
+          <div class="drawer-actions">
+            <button type="button" id="btn-copy-drawer-path" class="btn btn-ghost btn-xs" title="Copy file path">Copy path</button>
+            <button type="button" id="btn-copy-drawer-selection" class="btn btn-ghost btn-xs" title="Copy highlighted lines or file">Copy selection</button>
+            <button type="button" id="btn-close-drawer" class="btn btn-ghost btn-icon" aria-label="Close code drawer">✕</button>
+          </div>
         </div>
         <div class="drawer-content">
-          <pre><code id="drawer-code-content"></code></pre>
+          <div id="drawer-code-content" class="drawer-code-lines"></div>
         </div>
       </aside>
     </div>
@@ -261,7 +373,7 @@
       <div class="modal-card modal-lg">
         <div class="modal-header">
           <h3 id="import-projects-title">Import repository configuration</h3>
-          <button id="btn-close-import" class="btn btn-ghost btn-icon" aria-label="Close import">✕</button>
+          <button type="button" id="btn-close-import" class="btn btn-ghost btn-icon" aria-label="Close import">✕</button>
         </div>
         <p class="text-muted small">Select a version 1 projects.json file (up to 1 MiB). Import adds configuration only: it does not clone or index code, replace existing repositories, or remove groups and dependencies.</p>
         <p class="text-muted small">Local paths are machine-specific. Review them with Edit / Branch before using Sync. Git credentials must come from this machine's authentication setup. Exported files may contain private names and paths; share them carefully.</p>
@@ -272,18 +384,18 @@
         <p id="import-projects-status" class="transfer-status" role="status" aria-live="polite"></p>
         <div id="import-projects-preview" class="transfer-preview"></div>
         <div class="modal-footer">
-          <button id="btn-cancel-import" class="btn btn-ghost">Cancel</button>
-          <button id="btn-confirm-import" class="btn btn-primary" disabled>Import</button>
+          <button type="button" id="btn-cancel-import" class="btn btn-ghost">Cancel</button>
+          <button type="button" id="btn-confirm-import" class="btn btn-primary" disabled>Import</button>
         </div>
       </div>
     </div>
 
     <!-- Modal: Add Repository -->
-    <div id="modal-add-repo" class="modal-overlay hidden">
+    <div id="modal-add-repo" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="add-repo-title">
       <div class="modal-card">
         <div class="modal-header">
-          <h3>Add Code Repository</h3>
-          <button id="btn-close-modal" class="btn btn-ghost btn-icon">✕</button>
+          <h3 id="add-repo-title">Add Code Repository</h3>
+          <button type="button" id="btn-close-modal" class="btn btn-ghost btn-icon" aria-label="Close add repository dialog">✕</button>
         </div>
         <form id="add-repo-form">
           <div class="form-group">
@@ -303,7 +415,7 @@
           </div>
           <div class="form-group">
             <label for="input-repo-path">Local Directory Path or Git URL</label>
-            <input type="text" id="input-repo-path" placeholder="/Users/name/projects/my-repo or https://github.com/org/repo.git" required class="input-text">
+            <input type="text" id="input-repo-path" placeholder="/path/to/my-repo or https://github.com/org/repo.git" required class="input-text">
           </div>
           <div class="form-group" id="branch-group">
             <label for="input-repo-branch">Branch (optional)</label>
@@ -324,16 +436,16 @@
     </div>
 
     <!-- Modal: Edit Repository / Switch Branch -->
-    <div id="modal-edit-repo" class="modal-overlay hidden">
+    <div id="modal-edit-repo" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="edit-repo-title">
       <div class="modal-card">
         <div class="modal-header">
-          <h3>Edit Repository & Branch</h3>
-          <button id="btn-close-edit-modal" class="btn btn-ghost btn-icon">✕</button>
+          <h3 id="edit-repo-title">Edit Repository & Branch</h3>
+          <button type="button" id="btn-close-edit-modal" class="btn btn-ghost btn-icon" aria-label="Close edit repository dialog">✕</button>
         </div>
         <form id="edit-repo-form">
           <input type="hidden" id="edit-repo-id">
           <div class="form-group">
-            <label>Repository ID</label>
+            <label for="edit-repo-id-display">Repository ID</label>
             <input type="text" id="edit-repo-id-display" disabled class="input-text text-muted">
           </div>
           <div class="form-group">
@@ -369,15 +481,15 @@
     </div>
 
     <!-- Modal: Manage Groups -->
-    <div id="modal-manage-groups" class="modal-overlay hidden">
+    <div id="modal-manage-groups" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="manage-groups-title">
       <div class="modal-card modal-lg">
         <div class="modal-header">
-          <h3>Repository Groups</h3>
-          <button id="btn-close-groups-modal" class="btn btn-ghost btn-icon">✕</button>
+          <h3 id="manage-groups-title">Repository Groups</h3>
+          <button type="button" id="btn-close-groups-modal" class="btn btn-ghost btn-icon" aria-label="Close repository groups dialog">✕</button>
         </div>
-        <div class="modal-body" style="padding: 20px;">
-          <form id="create-group-form" style="display: flex; gap: 10px; margin-bottom: 20px;">
-            <input type="text" id="new-group-name" placeholder="New group name (e.g. platform, billing)..." required class="input-text" style="flex: 1;">
+        <div class="modal-body modal-body-padded">
+          <form id="create-group-form" class="create-group-form">
+            <input type="text" id="new-group-name" placeholder="New group name (e.g. platform, billing)..." required class="input-text flex-1">
             <button type="submit" class="btn btn-primary btn-sm">+ Create Group</button>
           </form>
 
@@ -389,16 +501,16 @@
     </div>
 
     <!-- Modal: Add Dependency Edge -->
-    <div id="modal-add-dependency" class="modal-overlay hidden">
+    <div id="modal-add-dependency" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="add-dependency-title">
       <div class="modal-card">
         <div class="modal-header">
-          <h3>Declare Repository Dependency</h3>
-          <button id="btn-close-dep-modal" class="btn btn-ghost btn-icon">✕</button>
+          <h3 id="add-dependency-title">Declare Repository Dependency</h3>
+          <button type="button" id="btn-close-dep-modal" class="btn btn-ghost btn-icon" aria-label="Close add dependency dialog">✕</button>
         </div>
         <form id="add-dep-form">
           <input type="hidden" id="dep-source-repo">
           <div class="form-group">
-            <label>Dependent Repository (Source)</label>
+            <label for="dep-source-repo-display">Dependent Repository (Source)</label>
             <input type="text" id="dep-source-repo-display" disabled class="input-text text-muted">
           </div>
           <div class="form-group">
@@ -416,6 +528,6 @@
     </div>
   </div>
 
-  <script src="app.js"></script>
+  <script type="module" src="app.js"></script>
 </body>
 </html>

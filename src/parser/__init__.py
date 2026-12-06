@@ -4,7 +4,12 @@ from .langchain_chunker import (
     CodeChunker,
     ASTChunker,
 )
-from .symbol_extractor import SymbolExtractor
+from .symbol_extractor import (
+    SymbolExtractor,
+    join_route_paths,
+    normalize_route_template,
+    split_route_method,
+)
 
 __all__ = [
     "LangChainCodeChunker",
@@ -12,4 +17,7 @@ __all__ = [
     "CodeChunker",
     "ASTChunker",
     "SymbolExtractor",
+    "normalize_route_template",
+    "split_route_method",
+    "join_route_paths",
 ]

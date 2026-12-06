@@ -43,83 +43,131 @@ class InstanceLock:
         self._fh = None
         self._refs = 0
         self.acquired = False
+        self._lock = threading.RLock()
+        self._started_at: Optional[float] = None
+        self._http_host: Optional[str] = None
+        self._http_port: Optional[int] = None
 
     def _read_owner(self) -> Dict[str, Any]:
+        return read_lock_owner(self.data_dir)
+
+    def _write_owner_metadata(self) -> None:
+        """Rewrite lock metadata in-place on the active flock-locked descriptor."""
+        if self._fh is None:
+            return
+        payload: Dict[str, Any] = {
+            "pid": os.getpid(),
+            "started_at": self._started_at
+            if self._started_at is not None
+            else time.time(),
+            "data_dir": self.data_dir,
+        }
+        if self._http_host is not None and self._http_port is not None:
+            payload["http_host"] = self._http_host
+            payload["http_port"] = self._http_port
+        self._fh.seek(0)
+        self._fh.write(json.dumps(payload, separators=(",", ":")))
+        self._fh.truncate()
+        self._fh.flush()
         try:
-            with open(self.lock_path, "r", encoding="utf-8") as f:
-                return json.loads(f.read() or "{}")
-        except Exception:
-            return {}
+            os.fsync(self._fh.fileno())
+        except OSError:
+            pass
+
+    def set_http_endpoint(self, host: Optional[str], port: Optional[int]) -> bool:
+        """
+        Persist or clear the bound HTTP endpoint in `.rag-instance.lock` without
+        replacing the file inode so active `flock` ownership stays intact.
+        """
+        with self._lock:
+            if not self.acquired:
+                return False
+            if host is not None and port is not None:
+                self._http_host = str(host)
+                self._http_port = int(port)
+            else:
+                self._http_host = None
+                self._http_port = None
+            self._write_owner_metadata()
+            return True
 
     def acquire(self) -> bool:
-        if self.acquired:
-            self._refs += 1
-            return True
+        with self._lock:
+            if self.acquired:
+                self._refs += 1
+                return True
 
-        if fcntl is None:
-            logger.warning(
-                "File locking is unavailable on this platform; single-instance enforcement is disabled."
-            )
+            if fcntl is None:
+                logger.warning(
+                    "File locking is unavailable on this platform; single-instance enforcement is disabled."
+                )
+                self._started_at = time.time()
+                self.acquired = True
+                self._refs = 1
+                return True
+
+            Path(self.data_dir).mkdir(parents=True, exist_ok=True)
+            # Open read/write without truncating or O_APPEND so existing owner
+            # metadata stays intact on lock contention and in-place seek(0)
+            # rewrites preserve the flock-locked inode.
+            fd = os.open(str(self.lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+            fh = os.fdopen(fd, "r+", encoding="utf-8")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                owner = self._read_owner()
+                fh.close()
+                message = (
+                    f"Another Multi-Repo Code RAG instance (pid {owner.get('pid', 'unknown')}, "
+                    f"started {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(owner.get('started_at', time.time())))}) "
+                    f"already owns the data directory '{self.data_dir}'. "
+                    f"Stop it first, or pass --allow-multi-instance to bypass this check."
+                )
+                if self.allow_multi_instance:
+                    logger.warning(message)
+                    self.acquired = False
+                    return False
+                raise InstanceLockError(message)
+
+            self._fh = fh
+            self._started_at = time.time()
+            self._http_host = None
+            self._http_port = None
+            self._write_owner_metadata()
             self.acquired = True
             self._refs = 1
+            logger.debug(
+                f"Acquired instance lock for '{self.data_dir}' (pid {os.getpid()})"
+            )
             return True
 
-        Path(self.data_dir).mkdir(parents=True, exist_ok=True)
-        fh = open(self.lock_path, "a+", encoding="utf-8")
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            owner = self._read_owner()
-            fh.close()
-            message = (
-                f"Another Multi-Repo Code RAG instance (pid {owner.get('pid', 'unknown')}, "
-                f"started {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(owner.get('started_at', time.time())))}) "
-                f"already owns the data directory '{self.data_dir}'. "
-                f"Stop it first, or pass --allow-multi-instance to bypass this check."
-            )
-            if self.allow_multi_instance:
-                logger.warning(message)
-                self.acquired = False
-                return False
-            raise InstanceLockError(message)
-
-        fh.seek(0)
-        fh.truncate()
-        fh.write(
-            json.dumps(
-                {
-                    "pid": os.getpid(),
-                    "started_at": time.time(),
-                    "data_dir": self.data_dir,
-                }
-            )
-        )
-        fh.flush()
-        self._fh = fh
-        self.acquired = True
-        self._refs = 1
-        logger.debug(
-            f"Acquired instance lock for '{self.data_dir}' (pid {os.getpid()})"
-        )
-        return True
-
     def release(self):
-        if not self.acquired:
-            return
-        self._refs -= 1
-        if self._refs > 0:
-            return
-        if self._fh is not None and fcntl is not None:
-            try:
-                fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                self._fh.close()
-            except Exception:
-                pass
-        self._fh = None
-        self.acquired = False
+        with self._lock:
+            if not self.acquired:
+                return
+            self._refs -= 1
+            if self._refs > 0:
+                return
+            if self._fh is not None and fcntl is not None:
+                if self._http_host is not None or self._http_port is not None:
+                    self._http_host = None
+                    self._http_port = None
+                    try:
+                        self._write_owner_metadata()
+                    except OSError:
+                        pass
+                try:
+                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
+            self._fh = None
+            self._http_host = None
+            self._http_port = None
+            self.acquired = False
         with _process_locks_guard:
             if _process_locks.get(self.data_dir) is self:
                 _process_locks.pop(self.data_dir, None)
@@ -127,6 +175,17 @@ class InstanceLock:
 
     def owner_info(self) -> Dict[str, Any]:
         return self._read_owner()
+
+
+def read_lock_owner(data_dir: str) -> Dict[str, Any]:
+    """Read `.rag-instance.lock` metadata for `data_dir` without acquiring the lock."""
+    lock_path = Path(data_dir).resolve() / LOCK_FILENAME
+    try:
+        with open(lock_path, "r", encoding="utf-8") as f:
+            data = json.loads(f.read() or "{}")
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
 
 
 def acquire_instance_lock(

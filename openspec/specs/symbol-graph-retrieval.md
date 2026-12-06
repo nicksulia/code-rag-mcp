@@ -3,6 +3,8 @@
 ## Status: ACTIVE
 ## Domain: Graph Retrieval
 
+> For detailed normative requirements and test scenarios (including precomputed exact-match centrality, three-tier qualified/partial symbol lookup, non-Python enclosing scope tracking, declarative YAML/SQL/Rego/HCL extractors, polyglot cross-repo HTTP/OpenAPI/event/env/SQL contracts, `trace_cross_repo_impact`, and query-seeded Personalized PageRank repository maps), see [symbol-graph-retrieval/spec.md](symbol-graph-retrieval/spec.md).
+
 ---
 
 ## 1. Overview

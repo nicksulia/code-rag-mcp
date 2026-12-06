@@ -1,7 +1,7 @@
 # Change Proposal: Foundation & Core Multi-Repo Code RAG System
 
 - **Change ID**: `01-foundation-and-core-rag`
-- **Author**: Antigravity Engineering
+- **Author**: Project Contributors
 - **Status**: IN_PROGRESS
 - **Created**: 2026-08-17
 

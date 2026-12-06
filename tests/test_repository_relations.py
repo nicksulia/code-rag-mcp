@@ -61,6 +61,13 @@ class TestRepositoryRelations(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0].name, "core-services")
 
+        fetched = self.repo_manager.get_group("core-services")
+        self.assertIsNotNone(fetched)
+        self.assertEqual(fetched.name, "core-services")
+        self.assertEqual(fetched.members, ["repo-a", "repo-b", "repo-c"])
+        self.assertIsNone(self.repo_manager.get_group("nonexistent-group"))
+        self.assertIsNone(self.repo_manager.get_group("   "))
+
         members = self.repo_manager.get_group_members("core-services")
         self.assertEqual(sorted(members), ["repo-a", "repo-b", "repo-c"])
 
@@ -185,6 +192,29 @@ class TestRepositoryRelations(unittest.TestCase):
         # Dependencies involving repo-a should be cleaned up
         self.assertEqual(self.repo_manager.get_dependents("repo-c"), [])
         self.assertEqual(self.repo_manager.get_dependencies("repo-d"), [])
+
+    def test_cli_cmd_group_remove_succeeds_with_get_group(self):
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from src.cli.main import cmd_group
+
+        self.repo_manager.create_group("core", ["repo-a", "repo-b"])
+        fake_service = SimpleNamespace(
+            repo_manager=self.repo_manager,
+            resolve_repo_ids=lambda ids: ids,
+        )
+        args = SimpleNamespace(group_action="remove", name="core", repos=["repo-a"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cmd_group(fake_service, args)
+
+        output = buf.getvalue()
+        self.assertIn("Removed ['repo-a'] from group 'core'", output)
+        self.assertIn("['repo-b']", output)
+        remaining = self.repo_manager.get_group("core")
+        self.assertIsNotNone(remaining)
+        self.assertEqual(remaining.members, ["repo-b"])
 
 
 if __name__ == "__main__":

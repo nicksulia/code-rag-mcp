@@ -1,0 +1,16 @@
+[run]
+source = src
+omit =
+    src/**/__init__.py
+    tests/**
+    main.py
+    data/**
+    fixtures/**
+
+[report]
+exclude_lines =
+    pragma: no cover
+    if __name__ == .__main__.:
+    @abstractmethod
+    raise NotImplementedError
+    if TYPE_CHECKING:

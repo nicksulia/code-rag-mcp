@@ -1,7 +1,7 @@
 # Change Proposal: LangChain-Based Code Chunking
 
 - **Change ID**: `05-langchain-code-chunking`
-- **Author**: Antigravity Engineering
+- **Author**: Project Contributors
 - **Status**: COMPLETED
 - **Created**: 2026-08-17
 

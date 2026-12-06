@@ -226,6 +226,29 @@ class TestLazyProbing(unittest.TestCase):
         self.assertFalse(status["ok"])
         self.assertEqual(status["pull_command"], "ollama pull qwen3-embedding:0.6b")
 
+    @patch("urllib.request.urlopen")
+    def test_provenance_dimension_guard_vs_unestablished_fallback(self, mock_urlopen):
+        mock_urlopen.side_effect = ConnectionRefusedError(61, "Connection refused")
+
+        # Unestablished runtime retains 384-dim offline fallback
+        unestablished = OllamaEmbeddingEngine(model="qwen3-embedding:0.6b")
+        self.assertEqual(len(unestablished.encode_text("def f(): pass")), 384)
+
+        # Fallback-dim provenance (384) also retains offline fallback
+        fallback_prov = OllamaEmbeddingEngine(
+            model="qwen3-embedding:0.6b", dimension_provider=lambda model: 384
+        )
+        self.assertEqual(len(fallback_prov.encode_batch(["def f(): pass"])[0]), 384)
+
+        # Established non-fallback provenance (1024) raises RuntimeError instead of 384 fallback
+        established = OllamaEmbeddingEngine(
+            model="qwen3-embedding:0.6b", dimension_provider=lambda model: 1024
+        )
+        with self.assertRaises(RuntimeError):
+            established.encode_text("def f(): pass")
+        with self.assertRaises(RuntimeError):
+            established.encode_batch(["def f(): pass"])
+
 
 class TestDefaultModel(unittest.TestCase):
     def test_default_is_0_6b(self):
@@ -291,6 +314,90 @@ class TestInstanceLock(unittest.TestCase):
         self.assertIs(a, b)
         b.release()
         a.release()
+
+    def test_set_http_endpoint_preserves_inode_flock_and_clears_on_release(self):
+        with tempfile.TemporaryDirectory() as data_dir:
+            first = InstanceLock(data_dir)
+            self.assertTrue(first.acquire())
+            try:
+                inode_before = first.lock_path.stat().st_ino
+                self.assertTrue(first.set_http_endpoint("127.0.0.1", 8123))
+                self.assertEqual(first.lock_path.stat().st_ino, inode_before)
+                owner = first.owner_info()
+                self.assertEqual(owner.get("http_host"), "127.0.0.1")
+                self.assertEqual(owner.get("http_port"), 8123)
+                self.assertIn("pid", owner)
+
+                # Competing process/descriptor must still see active flock
+                with self.assertRaises(InstanceLockError):
+                    InstanceLock(data_dir).acquire()
+
+                # Explicit clear keeps lock active and inode unchanged
+                self.assertTrue(first.set_http_endpoint(None, None))
+                self.assertEqual(first.lock_path.stat().st_ino, inode_before)
+                cleared = first.owner_info()
+                self.assertNotIn("http_host", cleared)
+                self.assertNotIn("http_port", cleared)
+                with self.assertRaises(InstanceLockError):
+                    InstanceLock(data_dir).acquire()
+
+                # Setting again then releasing clears metadata while preserving file
+                self.assertTrue(first.set_http_endpoint("::1", 9001))
+            finally:
+                first.release()
+
+            self.assertTrue(first.lock_path.exists())
+            after_release = first.owner_info()
+            self.assertNotIn("http_host", after_release)
+            self.assertNotIn("http_port", after_release)
+
+            # Lock is reusable after release
+            second = InstanceLock(data_dir)
+            self.assertTrue(second.acquire())
+            second.release()
+
+    def test_start_server_wires_http_endpoint_and_clears_on_shutdown(self):
+        from src.server.api import start_server
+
+        with tempfile.TemporaryDirectory() as data_dir:
+            lock = InstanceLock(data_dir)
+            self.assertTrue(lock.acquire())
+            observed_during_serve = {}
+
+            class DummyServer:
+                def __init__(self, addr, handler, bind_and_activate=False):
+                    self.server_address = ("127.0.0.1", 43210)
+                    self.closed = False
+
+                def server_bind(self):
+                    pass
+
+                def server_activate(self):
+                    pass
+
+                def serve_forever(self):
+                    observed_during_serve["owner"] = lock.owner_info()
+                    with unittest.TestCase().assertRaises(InstanceLockError):
+                        InstanceLock(data_dir).acquire()
+                    raise KeyboardInterrupt()
+
+                def server_close(self):
+                    self.closed = True
+
+            fake_service = MagicMock()
+            fake_service.instance_lock = lock
+            fake_service.repo_manager.has_ssh_keys.return_value = False
+            fake_service.shutdown.side_effect = lock.release
+
+            with patch("src.server.api.ThreadedHTTPServer", DummyServer):
+                start_server(fake_service, host="127.0.0.1", port=0)
+
+            self.assertEqual(observed_during_serve["owner"].get("http_host"), "127.0.0.1")
+            self.assertEqual(observed_during_serve["owner"].get("http_port"), 43210)
+            self.assertTrue(lock.lock_path.exists())
+            final_owner = lock.owner_info()
+            self.assertNotIn("http_host", final_owner)
+            self.assertNotIn("http_port", final_owner)
 
 
 class TestIndexProvenance(unittest.TestCase):

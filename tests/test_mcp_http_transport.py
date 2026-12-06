@@ -295,6 +295,75 @@ class TestMCPHttpTransport(MCPHandlerTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["result"], stdio_result)
 
+    def test_additive_tools_compact_wire_serialization_and_stdio_http_parity(self):
+        # Index a real local repo so search_codebases, trace_cross_repo_impact, and get_repo_map return rich data
+        repo_root = Path(self.temp_dir) / "parity_repo"
+        repo_root.mkdir()
+        (repo_root / "auth.py").write_text(
+            "def decode_jwt(tok):\n    return tok\n\n"
+            "def login_user(tok):\n    return decode_jwt(tok)\n",
+            encoding="utf-8",
+        )
+        self.service.add_repository("auth-repo", "Auth Repo", "local", str(repo_root), auto_sync=True)
+
+        requests = [
+            {"jsonrpc": "2.0", "id": 100, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {"name": "get_repo_map", "arguments": {"query": "login_user", "repos": ["auth-repo"], "token_budget": 600}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {"name": "trace_cross_repo_impact", "arguments": {"symbol_or_endpoint": "login_user", "depth": 2}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_codebases",
+                    "arguments": {"query": "login_user", "repos": ["auth-repo"], "diversify": True, "token_budget": 900},
+                },
+            },
+        ]
+
+        for req in requests:
+            output = io.StringIO()
+            with patch("sys.stdin", io.StringIO(json.dumps(req) + "\n")), contextlib.redirect_stdout(output):
+                self.mcp.run_stdio()
+            stdio_line = output.getvalue().rstrip("\n")
+            self.assertEqual(stdio_line.count("\n"), 0)
+            self.assertNotIn("\n  ", stdio_line)
+            stdio_obj = json.loads(stdio_line)
+
+            # Also inspect raw HTTP wire bytes via handler
+            handler = self.handler_cls.__new__(self.handler_cls)
+            handler.path = "/mcp"
+            handler.command = "POST"
+            req_bytes = json.dumps(req).encode("utf-8")
+            handler.headers = {"Content-Length": str(len(req_bytes))}
+            handler.rfile = io.BytesIO(req_bytes)
+            handler.wfile = io.BytesIO()
+            handler.response_code = 200
+            handler.send_response = lambda code, message=None: setattr(handler, "response_code", code)
+            handler.send_header = lambda k, v: None
+            handler.end_headers = lambda: None
+            attach_http_context(handler, ("127.0.0.1", 8000))
+            handler.do_POST()
+            raw_http = handler.wfile.getvalue().decode("utf-8")
+            self.assertNotIn("\n  ", raw_http)
+            http_obj = json.loads(raw_http)
+            self.assertEqual(http_obj, stdio_obj)
+
+        # Verify search result omits enriched_content
+        search_payload = json.loads(stdio_obj["result"]["content"][0]["text"])
+        self.assertGreaterEqual(len(search_payload["results"]), 1)
+        self.assertNotIn("enriched_content", search_payload["results"][0]["chunk"])
+
 
 class TestMCPOriginValidation(MCPHandlerTestCase):
     def test_disallowed_origin_rejected_before_processing(self):

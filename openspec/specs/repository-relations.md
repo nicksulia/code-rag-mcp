@@ -6,7 +6,7 @@
 ---
 
 ## 1. Overview
-Defines how repositories are related to one another — as named groups and as directed dependency edges — and how those relations are used to resolve the set of repositories a search or RAG query runs against.
+Defines how repositories are related to one another — as named groups and as directed dependency edges — and how those relations are used to resolve the set of repositories a search or retrieval query runs against.
 
 ---
 

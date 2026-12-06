@@ -1,0 +1,187 @@
+{
+  "schema_version": 1,
+  "description": "Public, reproducible multi-repo open-source benchmark suites for code-rag-mcp. Cloned on demand into gitignored data/ directories; no local paths are stored.",
+  "default_data_root": "data/benchmarks",
+  "default_suite": "polyglot-fullstack",
+  "suites": {
+    "polyglot-fullstack": {
+      "title": "PocketBase Go Server + TypeScript JS SDK",
+      "priority": "primary",
+      "cross_language": true,
+      "group": "pocketbase-stack",
+      "focus_areas": [
+        "cross_repo_http_api_contracts",
+        "polyglot_go_typescript_retrieval",
+        "reranker_min_score_calibration",
+        "auto_scope_expansion"
+      ],
+      "repos": [
+        {
+          "repo_id": "pocketbase",
+          "url": "https://github.com/pocketbase/pocketbase.git",
+          "branch": "master",
+          "commit": "7f2773ec234b62d0b80ca47c508397cb3d0da3ea",
+          "language": "go",
+          "role": "upstream"
+        },
+        {
+          "repo_id": "pocketbase-js-sdk",
+          "url": "https://github.com/pocketbase/js-sdk.git",
+          "branch": "master",
+          "commit": "b190b362c7dbb279f2e17b29d3463fda7c158dfd",
+          "language": "typescript",
+          "role": "downstream"
+        }
+      ],
+      "dependencies": [
+        {
+          "repo": "pocketbase-js-sdk",
+          "depends_on": "pocketbase"
+        }
+      ]
+    },
+    "polyglot-go-python": {
+      "title": "Ollama Go Server + Python SDK",
+      "priority": "primary",
+      "cross_language": true,
+      "group": "ollama-stack",
+      "focus_areas": [
+        "cross_repo_http_api_contracts",
+        "polyglot_go_python_retrieval",
+        "reranker_min_score_calibration",
+        "auto_scope_expansion"
+      ],
+      "repos": [
+        {
+          "repo_id": "ollama",
+          "url": "https://github.com/ollama/ollama.git",
+          "branch": "main",
+          "commit": "5823000cfc7ce4f4d30b291503eeedd0441a9510",
+          "language": "go",
+          "role": "upstream"
+        },
+        {
+          "repo_id": "ollama-python",
+          "url": "https://github.com/ollama/ollama-python.git",
+          "branch": "main",
+          "commit": "28029583004cc55b9e499319530f52aade19b054",
+          "language": "python",
+          "role": "downstream"
+        }
+      ],
+      "dependencies": [
+        {
+          "repo": "ollama-python",
+          "depends_on": "ollama"
+        }
+      ]
+    },
+    "polyglot-rust-ts": {
+      "title": "Meilisearch Rust Server + TypeScript JS SDK",
+      "priority": "primary",
+      "cross_language": true,
+      "group": "meilisearch-stack",
+      "focus_areas": [
+        "cross_repo_http_api_contracts",
+        "polyglot_rust_typescript_retrieval",
+        "reranker_min_score_calibration",
+        "auto_scope_expansion"
+      ],
+      "repos": [
+        {
+          "repo_id": "meilisearch",
+          "url": "https://github.com/meilisearch/meilisearch.git",
+          "branch": "main",
+          "commit": "94a613c7958f3da90495a2950772392cd77ca247",
+          "language": "rust",
+          "role": "upstream"
+        },
+        {
+          "repo_id": "meilisearch-js",
+          "url": "https://github.com/meilisearch/meilisearch-js.git",
+          "branch": "main",
+          "commit": "4602865c88923d511e5af6113ea434be077b7cd6",
+          "language": "typescript",
+          "role": "downstream"
+        }
+      ],
+      "dependencies": [
+        {
+          "repo": "meilisearch-js",
+          "depends_on": "meilisearch"
+        }
+      ]
+    },
+    "python-dependency": {
+      "title": "FastAPI + Starlette Upstream Dependency Pair",
+      "priority": "secondary",
+      "cross_language": false,
+      "group": "fastapi-stack",
+      "focus_areas": [
+        "python_symbol_dependency_expansion",
+        "compound_query_intent_blending",
+        "openapi_spec_and_workflow_disambiguation",
+        "pre_penalty_test_min_score"
+      ],
+      "repos": [
+        {
+          "repo_id": "starlette",
+          "url": "https://github.com/encode/starlette.git",
+          "branch": "main",
+          "commit": "3b1f01ec1e1900837158b08651377a41d25e9817",
+          "language": "python",
+          "role": "upstream"
+        },
+        {
+          "repo_id": "fastapi",
+          "url": "https://github.com/fastapi/fastapi.git",
+          "branch": "master",
+          "commit": "0124309edd2a59c8413716739e267c4f4e6e2d14",
+          "language": "python",
+          "role": "downstream"
+        }
+      ],
+      "dependencies": [
+        {
+          "repo": "fastapi",
+          "depends_on": "starlette"
+        }
+      ]
+    },
+    "react-ecosystem": {
+      "title": "Redux + React-Redux TypeScript Dependency Pair",
+      "priority": "secondary",
+      "cross_language": false,
+      "group": "redux-stack",
+      "focus_areas": [
+        "typescript_react_hooks_and_store_expansion",
+        "compound_query_intent_blending",
+        "reranker_min_score_calibration"
+      ],
+      "repos": [
+        {
+          "repo_id": "redux",
+          "url": "https://github.com/reduxjs/redux.git",
+          "branch": "master",
+          "commit": "ce8d8362218b43219437badba5ec23e3cfaa918e",
+          "language": "typescript",
+          "role": "upstream"
+        },
+        {
+          "repo_id": "react-redux",
+          "url": "https://github.com/reduxjs/react-redux.git",
+          "branch": "master",
+          "commit": "8e54f5b9dbbdcc972c120ad3ce3c1c57fc2e89fd",
+          "language": "typescript",
+          "role": "downstream"
+        }
+      ],
+      "dependencies": [
+        {
+          "repo": "react-redux",
+          "depends_on": "redux"
+        }
+      ]
+    }
+  }
+}

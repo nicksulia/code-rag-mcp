@@ -2,12 +2,14 @@
 
 ## Status: ACTIVE
 ## Domain: Indexing & Storage
-## Version: 2.2.0
+## Version: 2.5.0
+
+> For detailed normative requirements and test scenarios, see [hybrid-indexing/spec.md](hybrid-indexing/spec.md).
 
 ---
 
 ## 1. Overview
-The Hybrid Indexing system combines multi-vector dense semantic embeddings with field-weighted BM25F lexical ranking and Code Graph Centrality. It natively supports **Ollama with `qwen3-embedding:0.6b`** (default, with larger Qwen3 variants selectable) for local dense vector generation alongside Google Gemini, OpenAI, and high-dimensional offline subword embeddings.
+The Hybrid Indexing system combines multi-vector dense semantic embeddings (stored as L2-normalized IEEE 754 `float16` + 1-bit sign vectors in `vectors_v2.db` with two-stage Hamming + exact `float16` retrieval) with field-weighted SQLite FTS5 BM25F lexical ranking (`bm25f_v2.db`) and Code Graph Centrality. It natively supports **oMLX** (`Qwen3-Embedding-0.6B`, recommended on Apple Silicon), **Ollama** (`qwen3-embedding:0.6b`, default when unconfigured), and an explicit zero-dependency **Offline CPU** subword encoder (`AdvancedSubwordNeuralEngine`), alongside OpenAI-compatible (`unsloth`/`vllm`), Google Gemini, and OpenAI providers. Orphaned legacy v1 SQLite files (`vectors.db`, `lexical.db`) are safely reclaimed once v2 indexes exist.
 
 ---
 

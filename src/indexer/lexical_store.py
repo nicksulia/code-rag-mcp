@@ -1,24 +1,68 @@
 """
-BM25F (Field-Weighted BM25) lexical ranking engine for multi-repository codebases.
-Distinguishes between symbol names, signatures, docstrings, and code body with specialized field weights.
+SQLite FTS5 lexical ranking engine for multi-repository codebases.
+Distinguishes between symbol names, signatures, repository/file paths, docstrings, and code body with field-weighted native BM25 scoring.
 """
 
-import math
-import re
-import json
-import sqlite3
 import contextlib
 from pathlib import Path
-from typing import List, Dict, Tuple, Optional, Set, Any
-from ..models.schema import CodeChunk, ChunkType
+import re
+import sqlite3
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from ..models.schema import CodeChunk
 
 
-FIELD_WEIGHTS = {"symbol": 4.0, "signature": 2.5, "docstring": 2.0, "body": 1.0}
+FIELD_WEIGHTS = {
+    "symbol": 4.5,
+    "signature": 2.5,
+    "path": 3.0,
+    "docstring": 2.0,
+    "body": 1.0,
+}
 
-FIELD_B_PARAMS = {"symbol": 0.5, "signature": 0.6, "docstring": 0.75, "body": 0.85}
+FIELD_B_PARAMS = {
+    "symbol": 0.5,
+    "signature": 0.6,
+    "docstring": 0.75,
+    "path": 0.5,
+    "body": 0.85,
+}
+
+_SUBWORD_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|[0-9]+")
+_QUOTED_PHRASE_RE = re.compile(r'"([^"]*)"')
+_SQL_IN_BATCH = 500
+
+
+def _chunked(items: Sequence, size: int) -> Iterable[Sequence]:
+    """Yield slices of *items* with at most *size* elements."""
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
+def _normalize_path_text(repo_id: str, file_path: str) -> str:
+    """Normalize repository and file path separators to whitespace for tokenization."""
+    return (
+        f"{repo_id} {file_path}".replace("/", " ")
+        .replace("\\", " ")
+        .replace("-", " ")
+        .replace(".", " ")
+    )
+
+
+def _iter_query_segments(query: str) -> Iterable[Tuple[str, bool]]:
+    """Yield (segment_text, is_quoted_phrase) slices in source order."""
+    pos = 0
+    for match in _QUOTED_PHRASE_RE.finditer(query):
+        if match.start() > pos:
+            yield query[pos : match.start()], False
+        yield match.group(1), True
+        pos = match.end()
+    if pos < len(query):
+        yield query[pos:], False
 
 
 class BM25LexicalStore:
+    """SQLite FTS5-backed lexical store supporting field weights and phrase queries."""
+
     def __init__(self, data_dir: str = "./data", k1: float = 1.2):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -26,284 +70,237 @@ class BM25LexicalStore:
         self.k1 = k1
         self._init_db()
 
+    def _connect(self) -> sqlite3.Connection:
+        """Opens a SQLite connection configured with busy_timeout=30000ms."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+        conn.execute("PRAGMA busy_timeout=30000;")
+        return conn
+
     def _init_db(self):
-        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
+        with contextlib.closing(self._connect()) as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
             cursor = conn.cursor()
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS chunk_field_lengths (
-                    chunk_id TEXT PRIMARY KEY,
-                    repo_id TEXT NOT NULL,
-                    len_symbol INTEGER NOT NULL,
-                    len_signature INTEGER NOT NULL,
-                    len_docstring INTEGER NOT NULL,
-                    len_body INTEGER NOT NULL
-                )
-            """)
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS bm25f_index (
-                    token TEXT NOT NULL,
-                    chunk_id TEXT NOT NULL,
-                    repo_id TEXT NOT NULL,
-                    tf_symbol INTEGER DEFAULT 0,
-                    tf_signature INTEGER DEFAULT 0,
-                    tf_docstring INTEGER DEFAULT 0,
-                    tf_body INTEGER DEFAULT 0,
-                    PRIMARY KEY (token, chunk_id)
-                )
-            """)
+            # Drop legacy custom BM25F tables cleanly when initializing FTS5 schema
+            cursor.execute("DROP TABLE IF EXISTS bm25f_index")
+            cursor.execute("DROP TABLE IF EXISTS chunk_field_lengths")
+
             cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_bm25f_token ON bm25f_index(token)"
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+                    symbol_tokens,
+                    signature_tokens,
+                    path_tokens,
+                    docstring_tokens,
+                    body_tokens,
+                    repo_id UNINDEXED,
+                    chunk_id UNINDEXED,
+                    tokenize = "unicode61 tokenchars '_'"
+                )
+                """
             )
             cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_bm25f_repo ON bm25f_index(repo_id)"
+                """
+                CREATE TABLE IF NOT EXISTS fts_chunk_map (
+                    chunk_id TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL,
+                    fts_rowid INTEGER NOT NULL
+                )
+                """
+            )
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_fts_chunk_map_repo ON fts_chunk_map(repo_id)"
             )
             conn.commit()
 
     def tokenize_code(self, text: Optional[str]) -> List[str]:
         if not text:
             return []
-        words = re.findall(r"[A-Za-z0-9_]+", text.lower())
+        words = re.findall(r"[A-Za-z0-9_]+", text)
         tokens: List[str] = []
         for w in words:
-            tokens.append(w)
-            subparts = re.findall(r"[a-z]+|[0-9]+", w)
+            tokens.append(w.lower())
+            # Split camelCase/PascalCase/acronym/digit boundaries BEFORE lowercasing
+            subparts = _SUBWORD_RE.findall(w)
             if len(subparts) > 1:
-                tokens.extend(subparts)
+                tokens.extend(s.lower() for s in subparts)
         return tokens
+
+    def _delete_fts_rowids(self, cursor: sqlite3.Cursor, rowids: Sequence[int]) -> None:
+        """Delete rows from chunks_fts in bounded SQLite IN-clause batches."""
+        for batch in _chunked(rowids, _SQL_IN_BATCH):
+            placeholders = ",".join("?" for _ in batch)
+            cursor.execute(
+                f"DELETE FROM chunks_fts WHERE rowid IN ({placeholders})",  # nosec B608  # parameterized '?' placeholders only
+                batch,
+            )
+
+    def _delete_chunk_ids(
+        self, cursor: sqlite3.Cursor, chunk_ids: Sequence[str]
+    ) -> None:
+        """Remove existing chunks from both chunks_fts and fts_chunk_map by chunk_id."""
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        for batch in _chunked(unique_ids, _SQL_IN_BATCH):
+            placeholders = ",".join("?" for _ in batch)
+            cursor.execute(
+                f"SELECT fts_rowid FROM fts_chunk_map WHERE chunk_id IN ({placeholders})",  # nosec B608  # parameterized '?' placeholders only
+                batch,
+            )
+            rowids = [row[0] for row in cursor.fetchall()]
+            if rowids:
+                self._delete_fts_rowids(cursor, rowids)
+            cursor.execute(
+                f"DELETE FROM fts_chunk_map WHERE chunk_id IN ({placeholders})",  # nosec B608  # parameterized '?' placeholders only
+                batch,
+            )
 
     def add_chunks(self, chunks: List[CodeChunk]):
         if not chunks:
             return
+        unique_chunks = list({chunk.chunk_id: chunk for chunk in chunks}.values())
 
-        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
+        with contextlib.closing(self._connect()) as conn:
             cursor = conn.cursor()
-            for chunk in chunks:
-                # 1. Field extraction
-                sym_tokens = self.tokenize_code(chunk.symbol_name)
-                sig_tokens = self.tokenize_code(
-                    "\n".join(chunk.raw_content.splitlines()[:3])
-                )
-                doc_tokens = self.tokenize_code(chunk.docstring)
-                body_tokens = self.tokenize_code(chunk.raw_content)
+            self._delete_chunk_ids(cursor, [c.chunk_id for c in unique_chunks])
 
-                # Lengths
+            for chunk in unique_chunks:
+                sym_tokens = " ".join(self.tokenize_code(chunk.symbol_name))
+                sig_tokens = " ".join(
+                    self.tokenize_code("\n".join(chunk.raw_content.splitlines()[:3]))
+                )
+                path_tokens = " ".join(
+                    self.tokenize_code(
+                        _normalize_path_text(chunk.repo_id, chunk.file_path)
+                    )
+                )
+                doc_tokens = " ".join(self.tokenize_code(chunk.docstring))
+                body_tokens = " ".join(self.tokenize_code(chunk.raw_content))
+
                 cursor.execute(
                     """
-                    INSERT OR REPLACE INTO chunk_field_lengths (
-                        chunk_id, repo_id, len_symbol, len_signature, len_docstring, len_body
-                    ) VALUES (?, ?, ?, ?, ?, ?)
-                """,
+                    INSERT INTO chunks_fts (
+                        symbol_tokens,
+                        signature_tokens,
+                        path_tokens,
+                        docstring_tokens,
+                        body_tokens,
+                        repo_id,
+                        chunk_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
-                        chunk.chunk_id,
+                        sym_tokens,
+                        sig_tokens,
+                        path_tokens,
+                        doc_tokens,
+                        body_tokens,
                         chunk.repo_id,
-                        len(sym_tokens),
-                        len(sig_tokens),
-                        len(doc_tokens),
-                        len(body_tokens),
+                        chunk.chunk_id,
                     ),
                 )
-
-                # Token frequency aggregation across fields
-                field_tfs: Dict[str, Dict[str, int]] = {}
-                for t in set(sym_tokens + sig_tokens + doc_tokens + body_tokens):
-                    field_tfs[t] = {
-                        "symbol": sym_tokens.count(t),
-                        "signature": sig_tokens.count(t),
-                        "docstring": doc_tokens.count(t),
-                        "body": body_tokens.count(t),
-                    }
-
-                for tok, counts in field_tfs.items():
-                    cursor.execute(
-                        """
-                        INSERT OR REPLACE INTO bm25f_index (
-                            token, chunk_id, repo_id, tf_symbol, tf_signature, tf_docstring, tf_body
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                        (
-                            tok,
-                            chunk.chunk_id,
-                            chunk.repo_id,
-                            counts["symbol"],
-                            counts["signature"],
-                            counts["docstring"],
-                            counts["body"],
-                        ),
-                    )
+                fts_rowid = cursor.lastrowid
+                cursor.execute(
+                    "INSERT INTO fts_chunk_map (chunk_id, repo_id, fts_rowid) VALUES (?, ?, ?)",
+                    (chunk.chunk_id, chunk.repo_id, fts_rowid),
+                )
 
             conn.commit()
 
     def delete_repo_chunks(self, repo_id: str):
-        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
+        with contextlib.closing(self._connect()) as conn:
             cursor = conn.cursor()
             cursor.execute(
-                "DELETE FROM chunk_field_lengths WHERE repo_id = ?", (repo_id,)
+                "SELECT fts_rowid FROM fts_chunk_map WHERE repo_id = ?",
+                (repo_id,),
             )
-            cursor.execute("DELETE FROM bm25f_index WHERE repo_id = ?", (repo_id,))
+            rowids = [row[0] for row in cursor.fetchall()]
+            if rowids:
+                self._delete_fts_rowids(cursor, rowids)
+            cursor.execute(
+                "DELETE FROM fts_chunk_map WHERE repo_id = ?",
+                (repo_id,),
+            )
             conn.commit()
 
     def delete_file_chunks(self, repo_id: str, chunk_ids: List[str]):
         if not chunk_ids:
             return
-        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
+        with contextlib.closing(self._connect()) as conn:
             cursor = conn.cursor()
-            placeholders = ",".join("?" for _ in chunk_ids)
-            cursor.execute(
-                f"DELETE FROM chunk_field_lengths WHERE chunk_id IN ({placeholders})",
-                chunk_ids,
-            )
-            cursor.execute(
-                f"DELETE FROM bm25f_index WHERE chunk_id IN ({placeholders})", chunk_ids
-            )
+            self._delete_chunk_ids(cursor, chunk_ids)
             conn.commit()
 
+    def _build_fts_query(self, query: str) -> Tuple[str, List[str]]:
+        """Build a safe FTS5 MATCH expression preserving quoted phrases and sanitizing operators."""
+        clauses: Dict[str, None] = {}
+        query_tokens: Dict[str, None] = {}
+
+        for segment, is_phrase in _iter_query_segments(query):
+            tokens = self.tokenize_code(segment)
+            if not tokens:
+                continue
+            query_tokens.update(dict.fromkeys(tokens))
+            if is_phrase:
+                clauses['"' + " ".join(tokens) + '"'] = None
+            else:
+                clauses.update(dict.fromkeys(f'"{tok}"' for tok in tokens))
+
+        if not clauses:
+            return "", []
+        return " OR ".join(clauses), list(query_tokens)
+
     def search_bm25(
-        self, query: str, repo_ids: Optional[List[str]] = None, limit: int = 15
+        self,
+        query: str,
+        repo_ids: Optional[List[str]] = None,
+        limit: int = 15,
+        field_weights: Optional[Dict[str, float]] = None,
     ) -> List[Tuple[str, float, List[str]]]:
         """
-        Executes BM25F ranking with field weights.
+        Executes FTS5 BM25 ranking with configurable per-field weights.
         Returns: List of (chunk_id, score, matched_tokens).
         """
-        q_tokens = self.tokenize_code(query)
-        if not q_tokens:
+        if not query or limit <= 0:
             return []
 
-        unique_q_tokens = list(set(q_tokens))
+        fts_query, query_tokens = self._build_fts_query(query)
+        if not fts_query:
+            return []
 
-        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
-            cursor = conn.cursor()
+        weights = dict(FIELD_WEIGHTS)
+        if field_weights:
+            weights.update(field_weights)
 
-            # Average field lengths across index
-            if repo_ids:
-                placeholders = ",".join("?" for _ in repo_ids)
-                cursor.execute(
-                    f"""
-                    SELECT COUNT(*), AVG(len_symbol), AVG(len_signature), AVG(len_docstring), AVG(len_body)
-                    FROM chunk_field_lengths WHERE repo_id IN ({placeholders})
-                """,
-                    repo_ids,
-                )
-            else:
-                cursor.execute("""
-                    SELECT COUNT(*), AVG(len_symbol), AVG(len_signature), AVG(len_docstring), AVG(len_body)
-                    FROM chunk_field_lengths
-                """)
-            row = cursor.fetchone()
-            N = row[0] or 1
-            avg_lens = {
-                "symbol": max(1.0, row[1] or 2.0),
-                "signature": max(1.0, row[2] or 10.0),
-                "docstring": max(1.0, row[3] or 15.0),
-                "body": max(1.0, row[4] or 50.0),
-            }
-
-            chunk_scores: Dict[str, float] = {}
-            matched_terms_map: Dict[str, List[str]] = {}
-
-            # Cache doc field lengths
-            doc_lengths: Dict[str, Dict[str, int]] = {}
-
-            for q_tok in unique_q_tokens:
-                if repo_ids:
-                    placeholders = ",".join("?" for _ in repo_ids)
-                    cursor.execute(
-                        f"""
-                        SELECT chunk_id, tf_symbol, tf_signature, tf_docstring, tf_body
-                        FROM bm25f_index WHERE token = ? AND repo_id IN ({placeholders})
-                    """,
-                        [q_tok] + repo_ids,
-                    )
-                else:
-                    cursor.execute(
-                        """
-                        SELECT chunk_id, tf_symbol, tf_signature, tf_docstring, tf_body
-                        FROM bm25f_index WHERE token = ?
-                    """,
-                        (q_tok,),
-                    )
-
-                postings = cursor.fetchall()
-                n_q = len(postings)
-                if n_q == 0:
-                    continue
-
-                # Robertson-Spärck Jones IDF
-                idf = math.log(1.0 + (N - n_q + 0.5) / (n_q + 0.5))
-                if idf < 0:
-                    idf = 0.05
-
-                for chunk_id, tf_sym, tf_sig, tf_doc, tf_body in postings:
-                    if chunk_id not in doc_lengths:
-                        cursor.execute(
-                            "SELECT len_symbol, len_signature, len_docstring, len_body FROM chunk_field_lengths WHERE chunk_id = ?",
-                            (chunk_id,),
-                        )
-                        l_row = cursor.fetchone()
-                        if l_row:
-                            doc_lengths[chunk_id] = {
-                                "symbol": l_row[0],
-                                "signature": l_row[1],
-                                "docstring": l_row[2],
-                                "body": l_row[3],
-                            }
-                        else:
-                            doc_lengths[chunk_id] = {
-                                k: int(v) for k, v in avg_lens.items()
-                            }
-
-                    d_len = doc_lengths[chunk_id]
-
-                    # BM25F normalized term frequency across all fields
-                    tfe_sym = FIELD_WEIGHTS["symbol"] * (
-                        tf_sym
-                        / (
-                            1.0
-                            - FIELD_B_PARAMS["symbol"]
-                            + FIELD_B_PARAMS["symbol"]
-                            * (d_len["symbol"] / avg_lens["symbol"])
-                        )
-                    )
-                    tfe_sig = FIELD_WEIGHTS["signature"] * (
-                        tf_sig
-                        / (
-                            1.0
-                            - FIELD_B_PARAMS["signature"]
-                            + FIELD_B_PARAMS["signature"]
-                            * (d_len["signature"] / avg_lens["signature"])
-                        )
-                    )
-                    tfe_doc = FIELD_WEIGHTS["docstring"] * (
-                        tf_doc
-                        / (
-                            1.0
-                            - FIELD_B_PARAMS["docstring"]
-                            + FIELD_B_PARAMS["docstring"]
-                            * (d_len["docstring"] / avg_lens["docstring"])
-                        )
-                    )
-                    tfe_body = FIELD_WEIGHTS["body"] * (
-                        tf_body
-                        / (
-                            1.0
-                            - FIELD_B_PARAMS["body"]
-                            + FIELD_B_PARAMS["body"]
-                            * (d_len["body"] / avg_lens["body"])
-                        )
-                    )
-
-                    total_tfe = tfe_sym + tfe_sig + tfe_doc + tfe_body
-
-                    # Term score
-                    term_score = idf * (total_tfe / (self.k1 + total_tfe))
-                    chunk_scores[chunk_id] = (
-                        chunk_scores.get(chunk_id, 0.0) + term_score
-                    )
-                    if chunk_id not in matched_terms_map:
-                        matched_terms_map[chunk_id] = []
-                    matched_terms_map[chunk_id].append(q_tok)
-
-        sorted_results = sorted(chunk_scores.items(), key=lambda x: x[1], reverse=True)
-        return [
-            (cid, score, matched_terms_map.get(cid, []))
-            for cid, score in sorted_results[:limit]
+        sql = (
+            "SELECT chunk_id, bm25(chunks_fts, ?, ?, ?, ?, ?) AS score, "
+            "symbol_tokens, signature_tokens, path_tokens, docstring_tokens, body_tokens "
+            "FROM chunks_fts WHERE chunks_fts MATCH ?"
+        )
+        params: List[object] = [
+            float(weights["symbol"]),
+            float(weights["signature"]),
+            float(weights["path"]),
+            float(weights["docstring"]),
+            float(weights["body"]),
+            fts_query,
         ]
+        if repo_ids:
+            placeholders = ",".join("?" for _ in repo_ids)
+            sql += f" AND repo_id IN ({placeholders})"
+            params.extend(repo_ids)
+        sql += " ORDER BY score ASC LIMIT ?"
+        params.append(int(limit))
+
+        with contextlib.closing(self._connect()) as conn:
+            cursor = conn.cursor()
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+
+        results: List[Tuple[str, float, List[str]]] = []
+        for chunk_id, raw_score, sym_s, sig_s, path_s, doc_s, body_s in rows:
+            doc_tokens = set()
+            for col in (sym_s, sig_s, path_s, doc_s, body_s):
+                if col:
+                    doc_tokens.update(col.split())
+            matched_terms = [tok for tok in query_tokens if tok in doc_tokens]
+            results.append((chunk_id, max(0.0, -float(raw_score)), matched_terms))
+        return results

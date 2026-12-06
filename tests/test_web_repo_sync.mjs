@@ -15,8 +15,10 @@ const chrome = spawn(process.env.CHROME_BIN || '/Applications/Google Chrome.app/
   '--disable-component-update', '--disable-sync', '--disable-extensions', 'about:blank'
 ], { stdio: ['ignore', 'ignore', 'pipe'] });
 const server = http.createServer(async (request, response) => {
-  const filename = request.url === '/' ? 'index.html' : request.url.slice(1);
-  if (!['index.html', 'app.js', 'style.css'].includes(filename)) {
+  const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+  const filename = pathname === '/' ? 'index.html' : pathname.slice(1);
+  const allowedStatic = /^(index\.html|app\.js|style\.css|js\/[a-z0-9_-]+\.js)$/;
+  if (!allowedStatic.test(filename)) {
     response.writeHead(404).end();
     return;
   }

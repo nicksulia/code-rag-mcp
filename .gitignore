@@ -7,7 +7,12 @@ __pycache__/
 
 # C extensions
 *.so
-
+.agent
+.agents
+.pi
+.github/agents
+.github/prompts
+.github/skills
 # Distribution / packaging
 .Python
 build/
@@ -123,3 +128,10 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# complexipy
+.complexipy_cache/
+
+# Linters
+.ruff_cache/
+.import_linter_cache/

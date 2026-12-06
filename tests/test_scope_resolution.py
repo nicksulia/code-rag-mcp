@@ -118,6 +118,33 @@ class TestScopeResolution(unittest.TestCase):
             sorted(scope.all_repo_ids), ["service-a", "service-b", "shared-lib"]
         )
 
+    def test_exact_repo_id_beats_prefix_substring_match(self):
+        self.service.repo_manager.register_repo(
+            "pocketbase",
+            "PocketBase",
+            "git",
+            "https://github.com/pocketbase/pocketbase.git",
+        )
+        self.service.repo_manager.register_repo(
+            "pocketbase-js-sdk",
+            "PocketBase JS SDK",
+            "git",
+            "https://github.com/pocketbase/js-sdk.git",
+        )
+
+        resolved = self.service.resolve_repo_ids(["pocketbase", "pocketbase-js-sdk"])
+        self.assertEqual(resolved, ["pocketbase", "pocketbase-js-sdk"])
+
+        scope = self.service.resolve_scope(repo_ids=["pocketbase-js-sdk"])
+        self.assertEqual(scope.primary, ["pocketbase-js-sdk"])
+
+        self.service.repo_manager.add_dependency("pocketbase-js-sdk", "pocketbase")
+        expanded_scope = self.service.resolve_scope(
+            repo_ids=["pocketbase-js-sdk"], expand="upstream", expand_depth=1
+        )
+        self.assertEqual(expanded_scope.primary, ["pocketbase-js-sdk"])
+        self.assertIn("pocketbase", expanded_scope.expanded)
+
     def test_both_expansion(self):
         # shared-lib: upstream -> core-utils, downstream -> service-a, service-b
         scope = self.service.resolve_scope(

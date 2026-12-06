@@ -209,10 +209,31 @@ class SearchResult:
     repo_relation: str = "primary"
     relation_direction: Optional[str] = None
     relation_hops: Optional[int] = None
+    already_seen_in_session: bool = False
+    co_changed_files: List[Dict[str, Any]] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "chunk": self.chunk.to_dict(),
+    def to_dict(self, include_enriched: bool = False) -> Dict[str, Any]:
+        if self.already_seen_in_session:
+            return {
+                "already_seen_in_session": True,
+                "score": self.score,
+                "repo_relation": self.repo_relation,
+                "chunk": {
+                    "chunk_id": self.chunk.chunk_id,
+                    "repo_id": self.chunk.repo_id,
+                    "file_path": self.chunk.file_path,
+                    "start_line": self.chunk.start_line,
+                    "end_line": self.chunk.end_line,
+                    "symbol_name": self.chunk.symbol_name,
+                },
+            }
+
+        chunk_dict = self.chunk.to_dict()
+        if not include_enriched:
+            chunk_dict.pop("enriched_content", None)
+
+        res: Dict[str, Any] = {
+            "chunk": chunk_dict,
             "score": self.score,
             "dense_rank": self.dense_rank,
             "sparse_rank": self.sparse_rank,
@@ -223,3 +244,6 @@ class SearchResult:
             "relation_direction": self.relation_direction,
             "relation_hops": self.relation_hops,
         }
+        if self.co_changed_files:
+            res["co_changed_files"] = self.co_changed_files
+        return res

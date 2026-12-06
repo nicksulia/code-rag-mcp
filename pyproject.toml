@@ -1,0 +1,161 @@
+[tool.pytest.ini_options]
+pythonpath = [".", "tests"]
+testpaths = ["tests"]
+python_files = ["test_*.py", "*_test.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-v --tb=short --import-mode=importlib"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+indent-width = 4
+exclude = [
+    "data",
+    "fixtures",
+    ".venv",
+    ".git",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".complexipy_cache",
+    "__pycache__",
+]
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = [
+    "E4",
+    "E7",
+    "E9",
+    "F",
+    "I",
+    "B",
+    "SIM",
+    "UP",
+    "PERF",
+    "C901",
+    "PLR0904",
+    "PLR0911",
+    "PLR0912",
+    "PLR0913",
+    "PLR0915",
+    "DOC202",
+    "DOC403",
+    "DOC502",
+    "D200",
+    "D205",
+    "D212",
+    "D415",
+    "D405",
+    "D410",
+    "D411",
+    "D412",
+    "D414",
+    "D416",
+    "D417",
+    "D419",
+]
+ignore = []
+fixable = ["ALL"]
+dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 15
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"__init__.py" = ["E402", "F401", "I", "D"]
+"tests/**" = ["E402", "E741", "F401", "F541", "F841", "PLR", "C901", "DOC", "D", "B", "SIM", "PERF", "UP", "I"]
+"scripts/**" = ["E402", "PLR", "C901", "DOC", "D", "B", "SIM", "PERF", "UP", "I", "F401"]
+"main.py" = ["PLR", "C901", "DOC", "D", "I"]
+# Temporary ignores for unrefactored legacy modules (to be tightened module-by-module)
+"src/cli/main.py" = ["E402", "F541", "I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/cli/runtime_startup.py" = ["F401", "I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/indexer/embeddings.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/indexer/index_meta.py" = ["I", "B", "SIM", "UP", "PERF", "DOC", "D"]
+"src/indexer/lexical_store.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/indexer/lifecycle.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/indexer/vector_store.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/ingestion/ssh_support.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/instance_lock.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/mcp/server.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/models/schema.py" = ["F401", "I", "UP", "DOC", "D"]
+"src/retriever/hybrid_retriever.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/retriever/path_classifier.py" = ["I", "UP"]
+"src/retriever/query_intent.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/retriever/reranker.py" = ["I", "B", "SIM", "UP", "PERF", "C901", "PLR", "DOC", "D"]
+"src/retriever/session_state.py" = ["I", "UP", "D"]
+# Public backward-compatible facades retaining legacy method count & positional arg signatures
+"src/ingestion/repo_manager.py" = ["PLR0904", "PLR0913"]
+"src/service.py" = ["PLR0904", "PLR0913"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+skip-magic-trailing-comma = false
+line-ending = "auto"
+docstring-code-format = false
+
+[tool.complexipy]
+paths = ["src"]
+max-complexity-allowed = 15
+baseline = ".quality/complexity-baseline.json"
+
+[tool.docstring_budget]
+path = "src"
+max_function_lines = 5
+max_class_lines = 6
+
+[tool.size_budget]
+path = "src"
+max_file_lines = 600
+max_class_methods = 20
+max_function_lines = 80
+baseline = ".quality/size-baseline.json"
+
+[tool.pyright]
+include = ["src"]
+exclude = ["data", "fixtures", ".venv", "tests"]
+ignore = [
+    "src/cli/main.py",
+    "src/indexer/embeddings.py",
+    "src/indexer/vector_store.py",
+    "src/ingestion/ssh_support.py",
+    "src/mcp/server.py",
+    "src/retriever/reranker.py",
+]
+pythonVersion = "3.12"
+typeCheckingMode = "basic"
+reportImportCycles = "error"
+
+[tool.bandit]
+exclude_dirs = ["tests", "data", "fixtures", ".venv", "scripts", ".ruff_cache"]
+skips = ["B101"]
+
+[tool.deptry]
+extend_exclude = ["data", "fixtures", "scripts", "tests"]
+requirements_files = ["requirements.txt"]
+requirements_files_dev = ["requirements-dev.txt"]
+
+[tool.deptry.per_rule_ignores]
+DEP001 = ["numpy", "flashrank"]
+
+[tool.importlinter]
+root_package = "src"
+
+[[tool.importlinter.contracts]]
+name = "Layer architecture"
+type = "layers"
+layers = [
+    "src.cli",
+    "src.server",
+    "src.mcp",
+    "src.service",
+    "src.app",
+    "src.retriever",
+    "src.indexer | src.parser | src.ingestion",
+    "src.models",
+]

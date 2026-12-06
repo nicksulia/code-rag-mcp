@@ -1,6 +1,6 @@
 # Specification: AST-Aware Code Parsing & Chunking
 
-## Status: SUPERSEDED (superseded by langchain-code-chunking.md)
+## Status: SUPERSEDED (superseded by code-chunking/spec.md; legacy `src/parser/ast_chunker.py` removed while retaining the `ASTChunker` alias)
 ## Domain: Code Intelligence
 
 ---

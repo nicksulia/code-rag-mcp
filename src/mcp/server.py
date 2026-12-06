@@ -1,12 +1,14 @@
 import sys
 import json
 import logging
-import traceback
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 from ..service import MultiRepoRAGService, resolve_data_dir
 from ..ingestion.repo_manager import (
-    RepositoryOperationError, safe_operation_error, validate_sync_options,
+    RepositoryOperationError,
+    safe_operation_error,
+    validate_sync_options,
 )
+from .tool_handlers import TOOL_HANDLERS
 
 logger = logging.getLogger("rag.mcp")
 
@@ -23,12 +25,19 @@ TOOLS_SPEC = [
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "The search query, code concept, identifier, symbol name, or architectural keyword (e.g. 'library content catalog' or 'create_catalog').",
+                    "description": (
+                        "The search query, code concept, identifier, symbol name, or "
+                        "architectural keyword (e.g. 'authenticate user' or 'verify_token')."
+                    ),
                 },
                 "repos": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional list of repository IDs or repository names to filter search results (e.g. ['update-api']). If omitted or null, searches across all indexed repositories.",
+                    "description": (
+                        "Optional list of repository IDs or repository names to filter "
+                        "search results (e.g. ['auth-service']). If omitted or null, "
+                        "searches across all indexed repositories."
+                    ),
                 },
                 "groups": {
                     "type": "array",
@@ -47,6 +56,22 @@ TOOLS_SPEC = [
                 "limit": {
                     "type": "integer",
                     "description": "Maximum number of ranked code chunks to return (default: 8, positive integer).",
+                },
+                "token_budget": {
+                    "type": "integer",
+                    "description": "Optional approximate token budget (~4 chars/token) to fold contiguous chunks and bound serialized payload size.",
+                },
+                "session_id": {
+                    "type": "string",
+                    "description": "Optional session ID to emit compact stubs for unchanged repeat hits and backfill deeper unseen chunks.",
+                },
+                "diversify": {
+                    "type": "boolean",
+                    "description": "Optional Maximal Marginal Relevance (MMR) diversification over body vectors (default: false).",
+                },
+                "rerank": {
+                    "type": "boolean",
+                    "description": "Optional override to enable (true) or disable (false) Stage-3 local cross-encoder reranking for this query.",
                 },
             },
             "required": ["query"],
@@ -94,6 +119,46 @@ TOOLS_SPEC = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "trace_cross_repo_impact",
+        "description": "Trace upstream, downstream, and cross-repository contract impact across code calls, HTTP/OpenAPI endpoints, async events, environment config wiring, and SQL/ORM table lineage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "symbol_or_endpoint": {
+                    "type": "string",
+                    "description": "Symbol name, qualified Class.method, HTTP route (e.g. 'POST /api/v1/orders/{id}'), event topic, env key, or SQL table name to trace.",
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Maximum traversal hop depth, clamped to [1, 4] (default: 2).",
+                },
+            },
+            "required": ["symbol_or_endpoint"],
+        },
+    },
+    {
+        "name": "get_repo_map",
+        "description": "Generate a query-seeded Personalized PageRank architectural repository map over the indexed symbol graph.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Optional search query or symbol/topic focus used to seed Personalized PageRank weights.",
+                },
+                "repos": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repository IDs or names to scope the repository map.",
+                },
+                "token_budget": {
+                    "type": "integer",
+                    "description": "Maximum approximate token budget for the rendered repository map (default: 2000).",
+                },
+            },
+        },
+    },
+    {
         "name": "list_repositories",
         "description": "List all registered and indexed code repositories with their file, chunk, and symbol counts, active Git branch, and sync status.",
         "inputSchema": {"type": "object", "properties": {}},
@@ -106,7 +171,7 @@ TOOLS_SPEC = [
             "properties": {
                 "repo_id": {
                     "type": "string",
-                    "description": "The unique repository ID to update (e.g. 'update-api').",
+                    "description": "The unique repository ID to update (e.g. 'auth-service').",
                 },
                 "branch": {
                     "type": "string",
@@ -214,17 +279,31 @@ TOOLS_SPEC = [
             "properties": {
                 "repo_id": {
                     "type": "string",
-                    "description": "The unique repository ID containing the file (e.g. 'update-api').",
+                    "description": "The unique repository ID containing the file (e.g. 'auth-service').",
                 },
                 "path": {
                     "type": "string",
-                    "description": "The file path relative to the repository root (e.g. 'src/polling/usecase.py').",
+                    "description": "The file path relative to the repository root (e.g. 'src/auth/service.py').",
                 },
             },
             "required": ["repo_id", "path"],
         },
     },
 ]
+
+
+def _jsonrpc_result(msg_id: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": msg_id, "result": result}
+
+
+def _tool_text_result(
+    msg_id: Any, text: str, *, is_error: bool = False
+) -> Dict[str, Any]:
+    content = [{"type": "text", "text": text}]
+    result: Dict[str, Any] = (
+        {"isError": True, "content": content} if is_error else {"content": content}
+    )
+    return _jsonrpc_result(msg_id, result)
 
 
 class MCPServer:
@@ -239,327 +318,112 @@ class MCPServer:
         params = request.get("params", {})
 
         if method == "initialize":
-            requested = params.get("protocolVersion") if isinstance(params, dict) else None
-            protocol_version = (
-                requested
-                if requested in SUPPORTED_PROTOCOL_VERSIONS
-                else SUPPORTED_PROTOCOL_VERSIONS[0]
+            return self._handle_initialize(msg_id, params)
+        if method == "tools/list":
+            return _jsonrpc_result(msg_id, {"tools": TOOLS_SPEC})
+        if method == "tools/call":
+            return self._handle_tools_call(msg_id, params)
+        if method == "notifications/initialized":
+            return None
+        if msg_id is None:
+            return None
+        return {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "error": {
+                "code": -32601,
+                "message": f"Method '{method}' not found",
+            },
+        }
+
+    def _handle_initialize(self, msg_id: Any, params: Any) -> Dict[str, Any]:
+        requested = params.get("protocolVersion") if isinstance(params, dict) else None
+        protocol_version = (
+            requested
+            if requested in SUPPORTED_PROTOCOL_VERSIONS
+            else SUPPORTED_PROTOCOL_VERSIONS[0]
+        )
+        return _jsonrpc_result(
+            msg_id,
+            {
+                "protocolVersion": protocol_version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "multi-repo-code-rag", "version": "1.0.0"},
+            },
+        )
+
+    def _handle_tools_call(self, msg_id: Any, params: Any) -> Dict[str, Any]:
+        tool_name = params.get("name")
+        arguments = params.get("arguments")
+        if not isinstance(arguments, dict):
+            arguments = {}
+        try:
+            content = self.execute_tool(tool_name, arguments)
+            return _tool_text_result(msg_id, json.dumps(content, separators=(",", ":")))
+        except RepositoryOperationError as error:
+            payload = error.to_dict(
+                include_config_saved=tool_name == "update_repository"
             )
-            return {
-                "jsonrpc": "2.0",
-                "id": msg_id,
-                "result": {
-                    "protocolVersion": protocol_version,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "multi-repo-code-rag", "version": "1.0.0"},
-                },
-            }
+            return _tool_text_result(
+                msg_id, json.dumps(payload, separators=(",", ":")), is_error=True
+            )
+        except Exception as exc:
+            if tool_name in {"sync_repository", "update_repository"}:
+                safe = safe_operation_error(exc, arguments.get("repo_id"))
+                text = json.dumps(safe.to_dict(), separators=(",", ":"))
+            else:
+                text = f"Error executing {tool_name}: {str(exc)}"
+            return _tool_text_result(msg_id, text, is_error=True)
 
-        elif method == "tools/list":
-            return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS_SPEC}}
+    def _validate_tool_args(self, tool_name: str, args: Dict[str, Any]) -> None:
+        if tool_name == "sync_repository":
+            validate_sync_options(
+                args.get("force", False), args.get("local_only", False)
+            )
+            if not args.get("repo_id"):
+                raise RepositoryOperationError("repository_not_found")
+        elif tool_name == "update_repository" and "ssh_key_id" in args:
+            self._validate_ssh_key_assignment(args)
 
-        elif method == "tools/call":
-            tool_name = params.get("name")
-            arguments = params.get("arguments")
-            if not isinstance(arguments, dict):
-                arguments = {}
-            try:
-                content = self.execute_tool(tool_name, arguments)
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "content": [
-                            {"type": "text", "text": json.dumps(content, indent=2)}
-                        ]
-                    },
-                }
-            except RepositoryOperationError as error:
-                return {
-                    "jsonrpc": "2.0", "id": msg_id,
-                    "result": {
-                        "isError": True,
-                        "content": [{"type": "text", "text": json.dumps(error.to_dict(include_config_saved=tool_name == "update_repository"), indent=2)}],
-                    },
-                }
-            except Exception as e:
-                if tool_name in {"sync_repository", "update_repository"}:
-                    safe = safe_operation_error(e, arguments.get("repo_id"))
-                    return {
-                        "jsonrpc": "2.0", "id": msg_id,
-                        "result": {
-                            "isError": True,
-                            "content": [{"type": "text", "text": json.dumps(safe.to_dict(), indent=2)}],
-                        },
-                    }
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "result": {
-                        "isError": True,
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": f"Error executing {tool_name}: {str(e)}",
-                            }
-                        ],
-                    },
-                }
+    def _validate_ssh_key_assignment(self, args: Dict[str, Any]) -> None:
+        value = args["ssh_key_id"]
+        if value is not None and (not isinstance(value, str) or not value):
+            raise RepositoryOperationError(
+                "ssh_assignment_invalid", "save_configuration", config_saved=False
+            )
+        try:
+            self.service.repo_manager.require_ssh_management()
+            if value is not None:
+                self.service.repo_manager.get_ssh_key(value)
+        except Exception as error:
+            raise safe_operation_error(
+                error, args.get("repo_id"), "save_configuration", False
+            ) from None
 
-        elif method == "notifications/initialized":
-            return None
-
-        else:
-            if msg_id is not None:
-                return {
-                    "jsonrpc": "2.0",
-                    "id": msg_id,
-                    "error": {
-                        "code": -32601,
-                        "message": f"Method '{method}' not found",
-                    },
-                }
-            return None
+    @staticmethod
+    def _needs_embedding_session(tool_name: str, args: Dict[str, Any]) -> bool:
+        if tool_name in {"search_codebases", "sync_repository"}:
+            return True
+        return tool_name == "update_repository" and bool(args.get("auto_sync", True))
 
     def execute_tool(self, tool_name: str, args: Dict[str, Any]) -> Any:
-        """Runs a tool with the embedding model held resident for its duration."""
-        if tool_name == "sync_repository":
-            validate_sync_options(args.get("force", False), args.get("local_only", False))
-        if tool_name == "update_repository" and "ssh_key_id" in args:
-            value = args["ssh_key_id"]
-            if value is not None and (not isinstance(value, str) or not value):
-                raise RepositoryOperationError("ssh_assignment_invalid", "save_configuration", config_saved=False)
-            try:
-                self.service.repo_manager.require_ssh_management()
-                if value is not None:
-                    self.service.repo_manager.get_ssh_key(value)
-            except Exception as error:
-                raise safe_operation_error(error, args.get("repo_id"), "save_configuration", False) from None
-        with self.service.embedding_session(f"mcp:{tool_name}"):
-            return self._execute_tool_impl(tool_name, args)
+        """Validate arguments and activate embedding_session only for embedding-dependent tools."""
+        self._validate_tool_args(tool_name, args)
+        if self._needs_embedding_session(tool_name, args):
+            with self.service.embedding_session(f"mcp:{tool_name}"):
+                return self._execute_tool_impl(tool_name, args)
+        return self._execute_tool_impl(tool_name, args)
 
     def _execute_tool_impl(self, tool_name: str, args: Dict[str, Any]) -> Any:
         if tool_name in {"sync_repository", "update_repository"}:
             logger.debug("MCP repository operation: tool=%s", tool_name)
         else:
             logger.debug(f"MCP execute_tool: name='{tool_name}', args={args}")
-        if tool_name == "search_codebases":
-            query = args.get("query", "")
-            repos = args.get("repos")
-            groups = args.get("groups")
-            expand = args.get("expand", "none")
-            expand_depth = args.get("expand_depth", 1)
-            limit_raw = args.get("limit")
-            try:
-                limit = int(limit_raw) if limit_raw is not None else 8
-                if limit <= 0:
-                    limit = 8
-            except (ValueError, TypeError):
-                limit = 8
-            scope = self.service.resolve_scope(
-                repo_ids=repos, groups=groups, expand=expand, expand_depth=expand_depth
-            )
-            results = self.service.search(
-                query=query,
-                repo_ids=repos,
-                groups=groups,
-                expand=expand,
-                expand_depth=expand_depth,
-                top_k=limit,
-            )
-            logger.debug(f"MCP search_codebases: found {len(results)} results")
-            res_obj = {"results": [r.to_dict() for r in results]}
-            if groups is not None or (expand is not None and expand != "none"):
-                res_obj["scope"] = scope.to_dict()
-            return res_obj
-
-        elif tool_name == "manage_repository_relations":
-            action = args.get("action")
-            if not action:
-                raise ValueError("Missing required argument: 'action'")
-
-            if action == "create_group":
-                group_name = args.get("group")
-                if not group_name:
-                    raise ValueError(
-                        "Missing required argument: 'group' for create_group"
-                    )
-                raw_repos = args.get("repos", [])
-                resolved_repos = (
-                    self.service.resolve_repo_ids(raw_repos) if raw_repos else []
-                )
-                group = self.service.repo_manager.create_group(
-                    group_name, resolved_repos
-                )
-                return {"group": group.to_dict()}
-
-            elif action == "delete_group":
-                group_name = args.get("group")
-                if not group_name:
-                    raise ValueError(
-                        "Missing required argument: 'group' for delete_group"
-                    )
-                ok = self.service.repo_manager.delete_group(group_name)
-                return {"success": ok, "deleted_group": group_name}
-
-            elif action == "add_to_group":
-                group_name = args.get("group")
-                if not group_name:
-                    raise ValueError(
-                        "Missing required argument: 'group' for add_to_group"
-                    )
-                raw_repos = args.get("repos", [])
-                if not raw_repos:
-                    raise ValueError(
-                        "Missing required argument: 'repos' for add_to_group"
-                    )
-                resolved_repos = self.service.resolve_repo_ids(raw_repos) or []
-                group = self.service.repo_manager.add_repos_to_group(
-                    group_name, resolved_repos
-                )
-                return {"group": group.to_dict()}
-
-            elif action == "remove_from_group":
-                group_name = args.get("group")
-                if not group_name:
-                    raise ValueError(
-                        "Missing required argument: 'group' for remove_from_group"
-                    )
-                raw_repos = args.get("repos", [])
-                if not raw_repos:
-                    raise ValueError(
-                        "Missing required argument: 'repos' for remove_from_group"
-                    )
-                resolved_repos = self.service.resolve_repo_ids(raw_repos) or []
-                removed_count = 0
-                for r in resolved_repos:
-                    if self.service.repo_manager.remove_repo_from_group(group_name, r):
-                        removed_count += 1
-                return {"success": True, "removed_count": removed_count}
-
-            elif action == "add_dependency":
-                raw_repo = args.get("repo")
-                raw_dep = args.get("depends_on")
-                if not raw_repo or not raw_dep:
-                    raise ValueError(
-                        "Missing required arguments: 'repo' and 'depends_on' for add_dependency"
-                    )
-                resolved_repo = (
-                    self.service.resolve_repo_ids([raw_repo]) or [raw_repo]
-                )[0]
-                resolved_dep = (self.service.resolve_repo_ids([raw_dep]) or [raw_dep])[
-                    0
-                ]
-                dep = self.service.repo_manager.add_dependency(
-                    resolved_repo, resolved_dep
-                )
-                return {"dependency": dep.to_dict()}
-
-            elif action == "remove_dependency":
-                raw_repo = args.get("repo")
-                raw_dep = args.get("depends_on")
-                if not raw_repo or not raw_dep:
-                    raise ValueError(
-                        "Missing required arguments: 'repo' and 'depends_on' for remove_dependency"
-                    )
-                resolved_repo = (
-                    self.service.resolve_repo_ids([raw_repo]) or [raw_repo]
-                )[0]
-                resolved_dep = (self.service.resolve_repo_ids([raw_dep]) or [raw_dep])[
-                    0
-                ]
-                ok = self.service.repo_manager.remove_dependency(
-                    resolved_repo, resolved_dep
-                )
-                return {
-                    "success": ok,
-                    "removed_dependency": f"{resolved_repo}->{resolved_dep}",
-                }
-
-            else:
-                raise ValueError(
-                    f"Unknown action for manage_repository_relations: '{action}'"
-                )
-
-        elif tool_name == "get_repository_relations":
-            raw_repo = args.get("repo")
-            if raw_repo:
-                resolved_repo = (
-                    self.service.resolve_repo_ids([raw_repo]) or [raw_repo]
-                )[0]
-                return self.service.repo_manager.get_repo_relations(resolved_repo)
-            else:
-                groups = self.service.repo_manager.list_groups()
-                repos = self.service.list_repositories()
-                all_deps = []
-                for r in repos:
-                    for d in self.service.repo_manager.get_dependencies(r.repo_id):
-                        all_deps.append({"repo_id": r.repo_id, "depends_on": d})
-                return {
-                    "groups": [g.to_dict() for g in groups],
-                    "dependencies": all_deps,
-                }
-
-        elif tool_name == "get_symbol_definition":
-            sym = args.get("symbol_name", "")
-            repo = args.get("repo_id")
-            return self.service.get_symbol_info(sym, repo)
-
-        elif tool_name == "get_call_hierarchy":
-            sym = args.get("symbol_name", "")
-            repo = args.get("repo_id")
-            return self.service.get_symbol_info(sym, repo)
-
-        elif tool_name == "get_cross_repo_api_links":
-            return {"links": self.service.get_cross_repo_api_links()}
-
-        elif tool_name == "list_repositories":
-            repos = self.service.list_repositories()
-            return {"repositories": [r.to_dict() for r in repos]}
-
-        elif tool_name == "update_repository":
-            repo_id = args.get("repo_id")
-            branch = args.get("branch")
-            url = args.get("url")
-            name = args.get("name")
-            auto_sync = args.get("auto_sync", True)
-            return self.service.update_repository(
-                repo_id=repo_id,
-                url_or_path=url,
-                branch=branch,
-                name=name,
-                auto_sync=auto_sync,
-                assignment={"ssh_key_id": args["ssh_key_id"]} if "ssh_key_id" in args else None,
-            )
-
-        elif tool_name == "sync_repository":
-            repo_id = args.get("repo_id")
-            force = args.get("force", False)
-            local_only = args.get("local_only", False)
-            validate_sync_options(force, local_only)
-            if not repo_id:
-                raise RepositoryOperationError("repository_not_found")
-            return self.service.sync_repository(repo_id=repo_id, force=force, local_only=local_only)
-
-        elif tool_name == "read_file":
-            repo_id = args.get("repo_id")
-            if not repo_id:
-                raise ValueError("Missing required argument: 'repo_id'")
-            file_path = args.get("path")
-            if not file_path:
-                raise ValueError("Missing required argument: 'path'")
-            content = self.service.get_file_content(repo_id, file_path)
-            if content is None:
-                return {
-                    "error": "File not found",
-                    "repo_id": repo_id,
-                    "file_path": file_path,
-                }
-            return {"repo_id": repo_id, "file_path": file_path, "content": content}
-
-        else:
+        handler = TOOL_HANDLERS.get(tool_name)
+        if handler is None:
             logger.warning(f"Unknown MCP tool requested: '{tool_name}'")
             raise ValueError(f"Unknown tool: {tool_name}")
+        return handler(self.service, args)
 
     def run_stdio(self):
         """Runs the MCP server reading from standard input."""
@@ -571,7 +435,7 @@ class MCPServer:
                 req = json.loads(line)
                 resp = self.handle_request(req)
                 if resp:
-                    sys.stdout.write(json.dumps(resp) + "\n")
+                    sys.stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
                     sys.stdout.flush()
             except Exception as e:
                 err_resp = {
@@ -579,7 +443,7 @@ class MCPServer:
                     "id": None,
                     "error": {"code": -32700, "message": f"Parse error: {str(e)}"},
                 }
-                sys.stdout.write(json.dumps(err_resp) + "\n")
+                sys.stdout.write(json.dumps(err_resp, separators=(",", ":")) + "\n")
                 sys.stdout.flush()
 
 

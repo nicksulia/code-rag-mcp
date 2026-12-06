@@ -1,13 +1,4 @@
-"""
-Path-based chunk classifier.
-
-Maps a chunk's file path to a ChunkClass (source/test/fixture/noise) using an
-ordered, anchored rule table covering the test conventions of every language
-the indexer supports. Classification is derived at query time, matches on
-whole path segments and filename boundaries (never unanchored substrings),
-and normalizes path separators to `/` so Windows-indexed repos classify
-identically to POSIX.
-"""
+"""Path-based chunk classifier mapping file paths to source/test/fixture/noise."""
 
 import re
 from enum import Enum

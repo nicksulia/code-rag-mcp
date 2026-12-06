@@ -10,7 +10,7 @@ from pathlib import Path
 from src.service import MultiRepoRAGService
 from src.mcp.server import MCPServer
 from test_ssh_keys import generate_key
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 
 class TestMCPServer(unittest.TestCase):
@@ -305,6 +305,160 @@ class TestMCPServer(unittest.TestCase):
         self.assertIn("scope", data)
         self.assertEqual(sorted(data["scope"]["primary"]), ["repo-a", "repo-b"])
         self.assertIn("repo-c", [e["repo_id"] for e in data["scope"]["expanded"]])
+
+    def test_selective_embedding_session_activation(self):
+        repo_root = self.test_dir / "repo-a-dir"
+        repo_root.mkdir()
+        (repo_root / "app.py").write_text("def alpha():\n    return 1\n", encoding="utf-8")
+        svc = MultiRepoRAGService(
+            data_dir=str(self.test_dir / "sel_data"),
+            embedding_provider="subword",
+            allow_multi_instance=True,
+        )
+        self.addCleanup(svc.shutdown)
+        svc.add_repository("repo-a", "Repo A", "local", str(repo_root), auto_sync=True)
+        mcp = MCPServer(service=svc)
+
+        non_embedding_calls = [
+            ("list_repositories", {}),
+            ("read_file", {"repo_id": "repo-a", "path": "app.py"}),
+            ("get_symbol_definition", {"symbol_name": "alpha"}),
+            ("get_call_hierarchy", {"symbol_name": "alpha"}),
+            ("get_cross_repo_api_links", {}),
+            ("trace_cross_repo_impact", {"symbol_or_endpoint": "alpha"}),
+            ("get_repo_map", {"query": "alpha"}),
+            ("manage_repository_relations", {"action": "create_group", "group": "g1", "repos": ["repo-a"]}),
+            ("get_repository_relations", {"repo": "repo-a"}),
+            ("update_repository", {"repo_id": "repo-a", "name": "Renamed", "auto_sync": False}),
+        ]
+        for tool_name, args in non_embedding_calls:
+            with patch.object(svc, "embedding_session", wraps=svc.embedding_session) as sess:
+                res = mcp.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                )["result"]
+                self.assertFalse(res.get("isError", False), (tool_name, res))
+                sess.assert_not_called()
+
+        for tool_name, args in (
+            ("search_codebases", {"query": "alpha"}),
+            ("sync_repository", {"repo_id": "repo-a"}),
+            ("update_repository", {"repo_id": "repo-a", "name": "SyncedAgain", "auto_sync": True}),
+        ):
+            with patch.object(svc, "embedding_session", wraps=svc.embedding_session) as sess:
+                res = mcp.handle_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": args},
+                    }
+                )["result"]
+                self.assertFalse(res.get("isError", False), (tool_name, res))
+                self.assertEqual(sess.call_args_list[0], call(f"mcp:{tool_name}"))
+
+    def test_compact_search_payload_and_new_mcp_tools(self):
+        tools = self.mcp.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+        by_name = {t["name"]: t for t in tools}
+        self.assertIn("trace_cross_repo_impact", by_name)
+        self.assertIn("get_repo_map", by_name)
+        search_props = by_name["search_codebases"]["inputSchema"]["properties"]
+        self.assertIn("token_budget", search_props)
+        self.assertIn("session_id", search_props)
+        self.assertIn("diversify", search_props)
+
+        repo_root = self.test_dir / "compact_repo"
+        repo_root.mkdir()
+        (repo_root / "orders.py").write_text(
+            "def validate_order(oid):\n    return oid\n\n"
+            "def create_order(oid):\n    return validate_order(oid)\n",
+            encoding="utf-8",
+        )
+        svc = MultiRepoRAGService(
+            data_dir=str(self.test_dir / "compact_data"),
+            embedding_provider="subword",
+            allow_multi_instance=True,
+        )
+        self.addCleanup(svc.shutdown)
+        svc.add_repository("orders", "Orders", "local", str(repo_root), auto_sync=True)
+        mcp = MCPServer(service=svc)
+
+        # Search payload uses compact JSON and omits enriched_content by default
+        res = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_codebases",
+                    "arguments": {"query": "create_order", "session_id": "mcp-s1", "diversify": True, "token_budget": 800},
+                },
+            }
+        )["result"]
+        raw_text = res["content"][0]["text"]
+        self.assertNotIn("\n  ", raw_text)
+        parsed = json.loads(raw_text)
+        self.assertTrue(len(parsed["results"]) >= 1)
+        self.assertNotIn("enriched_content", parsed["results"][0]["chunk"])
+        self.assertIn("raw_content", parsed["results"][0]["chunk"])
+
+        # Repeat search in same session emits compact already-seen stub
+        res2 = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_codebases",
+                    "arguments": {"query": "create_order", "session_id": "mcp-s1"},
+                },
+            }
+        )["result"]
+        parsed2 = json.loads(res2["content"][0]["text"])
+        self.assertTrue(any(r.get("already_seen_in_session") for r in parsed2["results"]))
+
+        # trace_cross_repo_impact validation and execution
+        err_res = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "trace_cross_repo_impact", "arguments": {"symbol_or_endpoint": "   "}},
+            }
+        )["result"]
+        self.assertTrue(err_res["isError"])
+        self.assertIn("symbol_or_endpoint", err_res["content"][0]["text"])
+
+        imp_res = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "trace_cross_repo_impact", "arguments": {"symbol_or_endpoint": "create_order", "depth": 2}},
+            }
+        )["result"]
+        self.assertFalse(imp_res.get("isError", False))
+        imp_data = json.loads(imp_res["content"][0]["text"])
+        self.assertEqual(imp_data["depth"], 2)
+        self.assertIn("orders", imp_data["affected_repos"])
+
+        # get_repo_map execution
+        map_res = mcp.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {"name": "get_repo_map", "arguments": {"query": "create_order", "repos": ["orders"], "token_budget": 500}},
+            }
+        )["result"]
+        self.assertFalse(map_res.get("isError", False))
+        map_data = json.loads(map_res["content"][0]["text"])
+        self.assertIn("create_order", map_data["repo_map"])
+        self.assertLessEqual(map_data["estimated_tokens"], 500)
 
 
 class TestGetFileContentContainment(unittest.TestCase):

@@ -7,6 +7,7 @@ import os
 import sqlite3
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -516,6 +517,258 @@ class TestServiceSync(unittest.TestCase):
                 current = RepoManager(str(self.data)).get_repo("real")
                 self.assertGreater(current.last_synced_at, before[0]["last_synced_at"])
                 self.assertIsNone(current.error_message)
+
+
+class TestFastIncrementalSync(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.data = self.root / "data"
+        self.service = MultiRepoRAGService(str(self.data), embedding_provider="subword")
+        self.addCleanup(self.service.shutdown)
+        self.manager = self.service.repo_manager
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            check=True,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=15,
+        )
+        return res.stdout.strip()
+
+    def _commit_all(self, cwd: Path, message: str) -> str:
+        self._git(cwd, "add", "-A")
+        self._git(
+            cwd,
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            message,
+        )
+        return self._git(cwd, "rev-parse", "HEAD")
+
+    def _init_git_repo(self, files: dict):
+        upstream = self.root / "upstream"
+        self._git(self.root, "init", "--initial-branch=main", str(upstream))
+        for rel, content in files.items():
+            path = upstream / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                path.write_bytes(content)
+            else:
+                path.write_text(content, encoding="utf-8")
+        c1 = self._commit_all(upstream, "initial")
+        self.service.add_repository("fast-git", "FastGit", "git", str(upstream))
+        checkout = self.manager.get_repo_root_path(self.manager.get_repo("fast-git"))
+        return upstream, checkout, c1
+
+    def test_sync_forwards_previous_commit_to_scan_repository_files(self):
+        upstream, _, c1 = self._init_git_repo({"app.py": "def alpha(): return 1\n"})
+        (upstream / "app.py").write_text("def alpha(): return 2\n")
+        c2 = self._commit_all(upstream, "second")
+
+        captured = []
+        orig_scan = self.manager.scan_repository_files
+
+        def spy_scan(repo, force=False, previous_commit=None):
+            captured.append((repo.commit_hash, previous_commit, force))
+            return orig_scan(repo, force=force, previous_commit=previous_commit)
+
+        with patch.object(self.manager, "scan_repository_files", side_effect=spy_scan):
+            res = self.service.sync_repository("fast-git")
+
+        self.assertEqual(res["modified_files"], 1)
+        self.assertEqual(captured, [(c2, c1, False)])
+
+    def test_clean_git_unchanged_head_skips_walk_and_checks_missing_or_protected(self):
+        _, checkout, c1 = self._init_git_repo(
+            {"src/main.py": "def main(): return 1\n", "src/helper.py": "def helper(): return 2\n"}
+        )
+        repo = self.manager.get_repo("fast-git")
+        self.assertEqual(repo.commit_hash, c1)
+
+        with patch("src.ingestion.repo_manager.os.walk", side_effect=AssertionError("os.walk must not run")), patch(
+            "src.ingestion.repo_manager.hashlib.sha256", side_effect=AssertionError("sha256 must not run")
+        ):
+            added, modified, deleted = self.manager.scan_repository_files(
+                repo, force=False, previous_commit=c1
+            )
+        self.assertEqual((added, modified, deleted), ([], {}, []))
+
+        # Missing file or newly registered protected path detected without walking
+        key_path = self.root / "registered.key"
+        key_path.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nTEST\n")
+        key_path.chmod(0o600)
+        os.unlink(checkout / "src" / "helper.py")
+        os.link(key_path, checkout / "src" / "helper.py")
+        # Even if git status is mocked clean (or protected path matches registered key identity),
+        # unchanged-HEAD verification reports src/helper.py in deleted when registered as protected.
+        with patch.object(
+            self.manager,
+            "protected_files",
+            return_value=self.manager.protected_files().__class__([str(key_path)]),
+        ), patch(
+            "src.ingestion.repo_manager._run_local_git_readonly",
+            return_value=subprocess.CompletedProcess(["git"], 0, "", ""),
+        ), patch("src.ingestion.repo_manager.os.walk", side_effect=AssertionError("os.walk must not run")):
+            added2, modified2, deleted2 = self.manager.scan_repository_files(
+                repo, force=False, previous_commit=c1
+            )
+        self.assertEqual(added2, [])
+        self.assertEqual(modified2, {})
+        self.assertEqual(deleted2, ["src/helper.py"])
+
+    def test_clean_git_diff_classifies_a_m_t_d_r_c_with_unicode_and_ignores(self):
+        upstream, _, c1 = self._init_git_repo(
+            {
+                "keep.py": "def keep(): return 0\n",
+                "modify.py": "def modify(): return 1\n",
+                "typechange.py": "def tc(): return 2\n",
+                "delete.py": "def delete_me(): return 3\n",
+                "rename_old.py": "def moved(): return 4\n",
+                "copy_src.py": ("def shared_logic(x):\n    return x + 42\n" * 6),
+            }
+        )
+        # Apply A, M, T, D, R (with spaces & UTF-8), C, plus ignored binary & oversized file
+        (upstream / "added file café.py").write_text("def added_cafe(): return 5\n", encoding="utf-8")
+        (upstream / "modify.py").write_text("def modify(): return 100\n", encoding="utf-8")
+        (upstream / "typechange.py").unlink()
+        (upstream / "typechange.py").symlink_to(upstream / "keep.py")
+        (upstream / "delete.py").unlink()
+        (upstream / "rename_old.py").rename(upstream / "renamed new.py")
+        (upstream / "copy_dst.py").write_text(
+            (upstream / "copy_src.py").read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        (upstream / "logo.png").write_bytes(b"\x89PNG\r\n")
+        (upstream / "huge.py").write_text("x = 1\n" * 300_000, encoding="utf-8")
+        c2 = self._commit_all(upstream, "bulk changes")
+
+        res = self.service.sync_repository("fast-git")
+        self.assertEqual(res["added_files"], 3)  # added file café.py, renamed new.py, copy_dst.py
+        self.assertEqual(res["modified_files"], 2)  # modify.py, typechange.py
+        self.assertEqual(res["deleted_files"], 2)  # delete.py, rename_old.py
+
+        indexed = set(self.manager.get_all_indexed_files("fast-git"))
+        self.assertIn("added file café.py", indexed)
+        self.assertIn("renamed new.py", indexed)
+        self.assertIn("copy_dst.py", indexed)
+        self.assertIn("copy_src.py", indexed)
+        self.assertIn("keep.py", indexed)
+        self.assertNotIn("delete.py", indexed)
+        self.assertNotIn("rename_old.py", indexed)
+        self.assertNotIn("logo.png", indexed)
+        self.assertNotIn("huge.py", indexed)
+
+        # Also explicitly verify C* record handling with -z parsing even if git rename/copy threshold varies
+        repo = self.manager.get_repo("fast-git")
+        checkout = self.manager.get_repo_root_path(repo)
+        (checkout / "copied_explicit.py").write_text("def copied(): return 9\n", encoding="utf-8")
+        fake_c1 = "1" * 40
+        fake_c2 = "2" * 40
+        repo.commit_hash = fake_c2
+        z_out = f"C100\0copy_src.py\0copied_explicit.py\0"
+        with patch(
+            "src.ingestion.repo_manager._run_local_git_readonly",
+            side_effect=[
+                subprocess.CompletedProcess(["git"], 0, "", ""),
+                subprocess.CompletedProcess(["git"], 0, z_out, ""),
+            ],
+        ), patch("src.ingestion.repo_manager.os.walk", side_effect=AssertionError("os.walk must not run")):
+            added_c, mod_c, del_c = self.manager.scan_repository_files(
+                repo, force=False, previous_commit=fake_c1
+            )
+        self.assertEqual(added_c, ["copied_explicit.py"])
+        self.assertEqual(mod_c, {})
+        self.assertEqual(del_c, [])
+
+    def test_gitignore_diff_dirty_tree_and_error_fall_back_to_os_walk(self):
+        upstream, checkout, c1 = self._init_git_repo(
+            {"keep.py": "def keep(): return 1\n", "drop_later.log": "log line\n"}
+        )
+
+        # 1. .gitignore modified in diff -> falls back to os.walk and deletes newly ignored untouched file
+        (upstream / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        c2 = self._commit_all(upstream, "add gitignore")
+        with patch("src.ingestion.repo_manager.os.walk", wraps=os.walk) as walk_spy:
+            res = self.service.sync_repository("fast-git")
+        self.assertGreater(walk_spy.call_count, 0)
+        self.assertEqual(res["deleted_files"], 1)
+        self.assertNotIn("drop_later.log", self.manager.get_all_indexed_files("fast-git"))
+
+        # 2. Dirty working tree (untracked file) -> git status --porcelain != "" -> falls back to os.walk
+        (checkout / "dirty_untracked.py").write_text("def dirty(): return 2\n", encoding="utf-8")
+        repo = self.manager.get_repo("fast-git")
+        with patch("src.ingestion.repo_manager.os.walk", wraps=os.walk) as walk_spy:
+            added, _, _ = self.manager.scan_repository_files(
+                repo, force=False, previous_commit=c2
+            )
+        self.assertGreater(walk_spy.call_count, 0)
+        self.assertIn("dirty_untracked.py", added)
+        (checkout / "dirty_untracked.py").unlink()
+
+        # 3. Non-empty mocked status stdout or git error -> falls back to os.walk
+        for fake_status in (
+            subprocess.CompletedProcess(["git"], 0, "HEAD\n", ""),
+            subprocess.CompletedProcess(["git"], 128, "", "fatal"),
+        ):
+            with patch(
+                "src.ingestion.repo_manager._run_local_git_readonly",
+                return_value=fake_status,
+            ), patch("src.ingestion.repo_manager.os.walk", wraps=os.walk) as walk_spy:
+                self.manager.scan_repository_files(repo, force=False, previous_commit=c2)
+            self.assertGreater(walk_spy.call_count, 0)
+
+    def test_os_walk_racy_window_vs_aged_mtime_hash_skipping(self):
+        local_dir = self.root / "local_racy"
+        local_dir.mkdir()
+        aged_file = local_dir / "aged.py"
+        aged_file.write_text("def aged(): return 1\n", encoding="utf-8")
+        # Set mtime 10 seconds in the past so (now - st_mtime) > 1.0
+        old_ts = time.time() - 10.0
+        os.utime(aged_file, (old_ts, old_ts))
+
+        repo = self.manager.register_repo("local-racy", "LocalRacy", "local", str(local_dir))
+        first = self.service.sync_repository("local-racy")
+        self.assertEqual(first["added_files"], 1)
+
+        # Aged unchanged file outside 1.0s racy window skips hashlib.sha256 completely
+        with patch(
+            "src.ingestion.repo_manager.hashlib.sha256",
+            side_effect=AssertionError("sha256 must be skipped for aged unchanged files"),
+        ):
+            added, modified, deleted = self.manager.scan_repository_files(repo, force=False)
+        self.assertEqual((added, modified, deleted), ([], {}, []))
+
+        # force=True still re-hashes aged files
+        with patch("src.ingestion.repo_manager.hashlib.sha256", wraps=hashlib.sha256) as sha_spy:
+            added_f, modified_f, deleted_f = self.manager.scan_repository_files(repo, force=True)
+        self.assertEqual((added_f, modified_f, deleted_f), (["aged.py"], {}, []))
+        self.assertEqual(sha_spy.call_count, 1)
+
+        # Same-size edit inside the 1.0s racy window (even with matching mtime) MUST re-hash
+        racy_file = local_dir / "racy.py"
+        racy_file.write_text("def racy(): return 1\n", encoding="utf-8")
+        self.service.sync_repository("local-racy")
+        racy_stat = racy_file.stat()
+        racy_file.write_text("def racy(): return 2\n", encoding="utf-8")
+        os.utime(racy_file, (racy_stat.st_atime, racy_stat.st_mtime))
+
+        with patch("src.ingestion.repo_manager.hashlib.sha256", wraps=hashlib.sha256) as sha_spy:
+            added_r, modified_r, deleted_r = self.manager.scan_repository_files(repo, force=False)
+        self.assertEqual(added_r, [])
+        self.assertIn("racy.py", modified_r)
+        self.assertEqual(deleted_r, [])
+        self.assertEqual(sha_spy.call_count, 1)
 
 
 if __name__ == "__main__":
