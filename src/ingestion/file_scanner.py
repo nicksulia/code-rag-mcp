@@ -28,7 +28,7 @@ DEFAULT_IGNORED_EXTENSIONS = (
     | {".tar", ".gz", ".tar.gz", ".7z", ".rar", ".exe", ".dll", ".so", ".dylib"}
     | {".bin", ".wasm", ".pyc", ".lock", ".min.js", ".min.css", ".map"}
     | {".bundle.js", ".woff", ".woff2", ".ttf", ".eot", ".mp3", ".mp4", ".mov"}
-    | {".db", ".sqlite", ".sqlite3"}
+    | {".db", ".sqlite", ".sqlite3", ".csv", ".tsv", ".xls", ".xlsx", ".parquet"}
 )
 ALLOWED_HIDDEN_DIRS = {".github"}
 ALLOWED_GITHUB_SUBDIRS = {"skills", "workflows"}
@@ -94,7 +94,8 @@ def is_path_ignored(rel_path: str, gitignore_patterns: list[str]) -> bool:
     parts = Path(rel_path).parts
     if not parts or _is_dir_or_hidden_ignored(parts):
         return True
-    if os.path.splitext(rel_path)[1].lower() in DEFAULT_IGNORED_EXTENSIONS:
+    name_lower = parts[-1].lower()
+    if any(name_lower.endswith(ext) for ext in DEFAULT_IGNORED_EXTENSIONS):
         return True
     return _matches_gitignore(rel_path, gitignore_patterns)
 

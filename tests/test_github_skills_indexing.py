@@ -109,6 +109,32 @@ class TestGitHubSkillsIndexing(unittest.TestCase):
             self.repo_manager.is_path_ignored("node_modules/package.json", [])
         )
 
+    def test_is_path_ignored_tabular_and_multi_dot_extensions(self):
+        for ignored in (
+            "docs/export.csv",
+            "docs/REPORT.CSV",
+            "data/metrics.tsv",
+            "reports/summary.xlsx",
+            "reports/legacy.xls",
+            "data/events.parquet",
+            "web/vendor/app.min.js",
+            "web/vendor/styles.min.css",
+            "web/vendor/app.bundle.js",
+            "archives/release.tar.gz",
+        ):
+            with self.subTest(path=ignored):
+                self.assertTrue(self.repo_manager.is_path_ignored(ignored, []))
+
+        for allowed in (
+            "web/app.js",
+            "web/styles.css",
+            "src/csv_parser.py",
+            "docs/README.md",
+            "package.json",
+        ):
+            with self.subTest(path=allowed):
+                self.assertFalse(self.repo_manager.is_path_ignored(allowed, []))
+
     def test_scan_repository_includes_github_skills_and_workflows(self):
         # 1. Allowed skill files
         skill_dir = Path(self.repo_dir) / ".github" / "skills" / "control-plane"
